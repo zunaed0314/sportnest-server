@@ -67,7 +67,7 @@ export const issueJwtCookie = async (
 
 // POST /auth/logout — Clear the HttpOnly JWT cookie
 export const clearJwtCookie = (_req: Request, res: Response): void => {
-  const { maxAge: _maxAge, ...clearOptions } = getCookieOptions();
+  const { maxAge, ...clearOptions } = getCookieOptions();
 
   res.clearCookie(AUTH_COOKIE_NAME, clearOptions);
 
