@@ -1,0 +1,2 @@
+1. Get all the ts files in the src folder 
+Get-ChildItem -Path src -Recurse -Filter *.ts | ForEach-Object { "`n===== $($_.FullName) =====`n" + (Get-Content $_.FullName -Raw) } | Set-Content all-server-code.txt

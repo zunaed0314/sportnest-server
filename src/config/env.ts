@@ -14,8 +14,25 @@ const envSchema = z.object({
       (val) => val.startsWith("mongodb://") || val.startsWith("mongodb+srv://"),
       'MONGODB_URI must start with "mongodb://" or "mongodb+srv://"',
     ),
-  CLIENT_URL: z.string().url("CLIENT_URL must be a valid URL"),
+  CLIENT_URL: z
+    .string()
+    .trim()
+    .url("CLIENT_URL must be a valid URL")
+    .transform((val) => val.replace(/\/+$/, "")),
   JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
+  CLOUDINARY_CLOUD_NAME: z.string().min(1, "CLOUDINARY_CLOUD_NAME is required"),
+  CLOUDINARY_API_KEY: z.string().min(1, "CLOUDINARY_API_KEY is required"),
+  CLOUDINARY_API_SECRET: z.string().min(1, "CLOUDINARY_API_SECRET is required"),
+  ADMIN_EMAILS: z
+    .string()
+    .optional()
+    .default("")
+    .transform((val) =>
+      val
+        .split(",")
+        .map((email) => email.trim().toLowerCase())
+        .filter(Boolean),
+    ),
 });
 
 const parsed = envSchema.safeParse(process.env);

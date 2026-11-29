@@ -23,6 +23,19 @@ export const facilitiesCollection: Collection<FacilityDocument> =
 export const bookingsCollection: Collection<BookingDocument> =
   db.collection<BookingDocument>("bookings");
 
+const ensureIndexes = async (): Promise<void> => {
+  await bookingsCollection.createIndex(
+    { facility_id: 1, booking_date: 1, time_slot: 1 },
+    {
+      name: "unique_active_booking_slot",
+      unique: true,
+      partialFilterExpression: {
+        status: { $in: ["pending", "confirmed"] },
+      },
+    },
+  );
+};
+
 let connectionPromise: Promise<MongoClient> | null = null;
 
 export const connectToMongoDB = async (): Promise<MongoClient> => {
@@ -31,7 +44,8 @@ export const connectToMongoDB = async (): Promise<MongoClient> => {
 
     connectionPromise = client
       .connect()
-      .then(() => {
+      .then(async () => {
+        await ensureIndexes();
         console.log("MongoDB connected successfully.");
         return client;
       })

@@ -1,5 +1,7 @@
 import dns from "node:dns";
-dns.setServers(["8.8.8.8", "8.8.4.4"]);
+if (process.env.NODE_ENV !== "production") {
+  dns.setServers(["8.8.8.8", "8.8.4.4"]);
+}
 
 import express, {
   type Express,
@@ -11,16 +13,35 @@ import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
+import multer from "multer";
 import { env } from "./config/env";
 import { connectToMongoDB } from "./config/db";
+import authRoutes from "./routes/auth.routes";
+import facilityRoutes from "./routes/facility.routes";
+import bookingRoutes from "./routes/booking.routes";
+import statsRoutes from "./routes/stats.routes";
+import uploadRoutes from "./routes/upload.routes";
 
 const app: Express = express();
+
+// Trust Vercel's reverse proxy in production so rate limiting reads real client IPs
+if (env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
+
+const allowedOrigins = Array.from(
+  new Set(
+    env.NODE_ENV === "production"
+      ? [env.CLIENT_URL]
+      : [env.CLIENT_URL, "http://localhost:3000"],
+  ),
+);
 
 // Security & core middleware
 app.use(helmet());
 app.use(
   cors({
-    origin: [env.CLIENT_URL, "http://localhost:3000"],
+    origin: allowedOrigins,
     credentials: true,
     methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
@@ -64,6 +85,58 @@ app.use(
     } catch (error: unknown) {
       next(error);
     }
+  },
+);
+
+// API Routes
+app.use("/auth", authRoutes);
+app.use("/facilities", facilityRoutes);
+app.use("/bookings", bookingRoutes);
+app.use("/stats", statsRoutes);
+app.use("/uploads", uploadRoutes);
+
+// 404 Not Found handler (JSON instead of Express default HTML)
+app.use((_req: Request, res: Response): void => {
+  res.status(404).json({
+    success: false,
+    message: "Route not found.",
+  });
+});
+
+// Global Error Handler (Express requires all 4 parameters to recognize error middleware)
+app.use(
+  (err: unknown, _req: Request, res: Response, _next: NextFunction): void => {
+    if (err instanceof multer.MulterError) {
+      const multerMessage =
+        err.code === "LIMIT_FILE_SIZE"
+          ? "Each image must be under 5 MB."
+          : err.code === "LIMIT_FILE_COUNT"
+            ? "You can upload at most 6 images per request."
+            : err.message;
+      res.status(400).json({
+        success: false,
+        message: multerMessage,
+      });
+      return;
+    }
+
+    if (err instanceof SyntaxError && "status" in err && err.status === 400) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid JSON payload.",
+      });
+      return;
+    }
+
+    const message =
+      err instanceof Error ? err.message : "Internal server error.";
+    console.error("Unhandled server error:", err);
+
+    res.status(500).json({
+      success: false,
+      message:
+        env.NODE_ENV === "production" ? "Internal server error." : message,
+    });
   },
 );
 

@@ -6,6 +6,8 @@ export type FacilityDocument = {
   name: string;
   facility_type: string;
   image: string;
+  images?: string[];
+  amenities?: string[];
   location: string;
   price_per_hour: number;
   capacity: number;

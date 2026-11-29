@@ -6,7 +6,7 @@ import {
   type JWTPayload,
 } from "jose-cjs";
 import { env } from "../config/env";
-import type { AuthUser } from "../types/express";
+import type { AuthUser, UserRole } from "../types/express";
 
 export const AUTH_COOKIE_NAME = "sportnest_token";
 
@@ -18,6 +18,9 @@ const betterAuthJWKS = createRemoteJWKSet(
 // Symmetric secret key (signs & verifies our HttpOnly cookie JWT)
 const cookieSecretKey: Uint8Array = new TextEncoder().encode(env.JWT_SECRET);
 
+const resolveUserRole = (email: string): UserRole =>
+  env.ADMIN_EMAILS.includes(email.toLowerCase()) ? "admin" : "user";
+
 const extractAuthUser = (payload: JWTPayload): AuthUser | null => {
   const id = typeof payload.sub === "string" ? payload.sub.trim() : "";
   const email =
@@ -28,7 +31,8 @@ const extractAuthUser = (payload: JWTPayload): AuthUser | null => {
     return null;
   }
 
-  return name ? { id, email, name } : { id, email };
+  const role = resolveUserRole(email);
+  return name ? { id, email, name, role } : { id, email, role };
 };
 
 export const verifyBetterAuthToken = async (
@@ -121,4 +125,28 @@ export const verifyToken = async (
       message: "Invalid or expired authentication token.",
     });
   }
+};
+
+export const requireAdmin = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void => {
+  if (!req.user) {
+    res.status(401).json({
+      success: false,
+      message: "Authentication required.",
+    });
+    return;
+  }
+
+  if (req.user.role !== "admin") {
+    res.status(403).json({
+      success: false,
+      message: "Admin privileges required.",
+    });
+    return;
+  }
+
+  next();
 };

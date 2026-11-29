@@ -1,0 +1,2761 @@
+﻿===== D:\PH\Full Stack\SportNest\sportnest-server\src\config\cloudinary.ts =====
+import { v2 as cloudinary } from "cloudinary";
+import { env } from "./env";
+
+cloudinary.config({
+  cloud_name: env.CLOUDINARY_CLOUD_NAME,
+  api_key: env.CLOUDINARY_API_KEY,
+  api_secret: env.CLOUDINARY_API_SECRET,
+  secure: true,
+});
+
+export { cloudinary };
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\config\db.ts =====
+import {
+  MongoClient,
+  ServerApiVersion,
+  type Collection,
+  type Db,
+} from "mongodb";
+import { env } from "./env";
+import type { BookingDocument, FacilityDocument } from "../types/models";
+
+const client = new MongoClient(env.MONGODB_URI, {
+  serverApi: {
+    version: ServerApiVersion.v1,
+    strict: true,
+    deprecationErrors: true,
+  },
+});
+
+const db: Db = client.db("sportnest");
+
+export const facilitiesCollection: Collection<FacilityDocument> =
+  db.collection<FacilityDocument>("facilities");
+
+export const bookingsCollection: Collection<BookingDocument> =
+  db.collection<BookingDocument>("bookings");
+
+const ensureIndexes = async (): Promise<void> => {
+  await bookingsCollection.createIndex(
+    { facility_id: 1, booking_date: 1, time_slot: 1 },
+    {
+      name: "unique_active_booking_slot",
+      unique: true,
+      partialFilterExpression: {
+        status: { $in: ["pending", "confirmed"] },
+      },
+    },
+  );
+};
+
+let connectionPromise: Promise<MongoClient> | null = null;
+
+export const connectToMongoDB = async (): Promise<MongoClient> => {
+  if (!connectionPromise) {
+    console.log("Connecting to MongoDB...");
+
+    connectionPromise = client
+      .connect()
+      .then(async () => {
+        await ensureIndexes();
+        console.log("MongoDB connected successfully.");
+        return client;
+      })
+      .catch((error: unknown) => {
+        connectionPromise = null;
+        throw error;
+      });
+  }
+
+  return connectionPromise;
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\config\env.ts =====
+import dotenv from "dotenv";
+import { z } from "zod";
+
+dotenv.config();
+
+const envSchema = z.object({
+  PORT: z.coerce.number().int().positive().default(5006),
+  NODE_ENV: z
+    .enum(["development", "production", "test"])
+    .default("development"),
+  MONGODB_URI: z
+    .string()
+    .refine(
+      (val) => val.startsWith("mongodb://") || val.startsWith("mongodb+srv://"),
+      'MONGODB_URI must start with "mongodb://" or "mongodb+srv://"',
+    ),
+  CLIENT_URL: z
+    .string()
+    .trim()
+    .url("CLIENT_URL must be a valid URL")
+    .transform((val) => val.replace(/\/+$/, "")),
+  JWT_SECRET: z.string().min(32, "JWT_SECRET must be at least 32 characters"),
+  CLOUDINARY_CLOUD_NAME: z.string().min(1, "CLOUDINARY_CLOUD_NAME is required"),
+  CLOUDINARY_API_KEY: z.string().min(1, "CLOUDINARY_API_KEY is required"),
+  CLOUDINARY_API_SECRET: z.string().min(1, "CLOUDINARY_API_SECRET is required"),
+  ADMIN_EMAILS: z
+    .string()
+    .optional()
+    .default("")
+    .transform((val) =>
+      val
+        .split(",")
+        .map((email) => email.trim().toLowerCase())
+        .filter(Boolean),
+    ),
+});
+
+const parsed = envSchema.safeParse(process.env);
+
+if (!parsed.success) {
+  console.error("Invalid environment variables:", parsed.error.issues);
+  process.exit(1);
+}
+
+export type Env = z.infer<typeof envSchema>;
+export const env: Env = parsed.data;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\auth.controller.ts =====
+import type { CookieOptions, Request, Response } from "express";
+import { env } from "../config/env";
+import {
+  AUTH_COOKIE_NAME,
+  signCookieToken,
+  verifyBetterAuthToken,
+} from "../middleware/auth.middleware";
+
+const getCookieOptions = (): CookieOptions => {
+  const isProduction = env.NODE_ENV === "production";
+
+  return {
+    httpOnly: true,
+    secure: isProduction,
+    sameSite: isProduction ? "none" : "lax",
+    maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+    path: "/",
+  };
+};
+
+// POST /auth/jwt â€” Exchange Better Auth Bearer token for an HttpOnly cookie
+export const issueJwtCookie = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  try {
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1];
+
+    if (!bearerToken) {
+      res.status(401).json({
+        success: false,
+        message: "Better Auth token is required.",
+      });
+      return;
+    }
+
+    const user = await verifyBetterAuthToken(bearerToken);
+
+    if (!user) {
+      res.status(401).json({
+        success: false,
+        message: "Invalid Better Auth token.",
+      });
+      return;
+    }
+
+    const cookieToken = await signCookieToken(user);
+
+    res.cookie(AUTH_COOKIE_NAME, cookieToken, getCookieOptions());
+
+    res.status(200).json({
+      success: true,
+      message: "Authentication cookie set successfully.",
+      user,
+    });
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("Failed to issue JWT cookie:", message);
+
+    res.status(401).json({
+      success: false,
+      message: "Invalid or expired Better Auth token.",
+    });
+  }
+};
+
+// POST /auth/logout â€” Clear the HttpOnly JWT cookie
+export const clearJwtCookie = (_req: Request, res: Response): void => {
+  const { maxAge, ...clearOptions } = getCookieOptions();
+
+  res.clearCookie(AUTH_COOKIE_NAME, clearOptions);
+
+  res.status(200).json({
+    success: true,
+    message: "Logged out successfully.",
+  });
+};
+
+// GET /auth/me â€” Return the verified user attached by verifyToken
+export const getCurrentUser = (req: Request, res: Response): void => {
+  if (!req.user) {
+    res.status(401).json({
+      success: false,
+      message: "Authentication required.",
+    });
+    return;
+  }
+
+  res.status(200).json({
+    success: true,
+    user: req.user,
+  });
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\booking.controller.ts =====
+import type { NextFunction, Request, Response } from "express";
+import { MongoServerError, ObjectId, type Filter } from "mongodb";
+import { bookingsCollection, facilitiesCollection } from "../config/db";
+import type { BookingDocument } from "../types/models";
+import { parseTimeSlot } from "../schemas/facility.schema";
+import {
+  bookedSlotsQuerySchema,
+  bookingQuerySchema,
+  createBookingSchema,
+  updateBookingStatusSchema,
+} from "../schemas/booking.schema";
+
+const parseObjectId = (
+  rawId: string | string[] | undefined,
+): ObjectId | null => {
+  if (
+    typeof rawId !== "string" ||
+    !/^[a-fA-F0-9]{24}$/.test(rawId) ||
+    !ObjectId.isValid(rawId)
+  ) {
+    return null;
+  }
+
+  return new ObjectId(rawId);
+};
+
+// POST /bookings â€” Protected booking creation with server-side pricing & double-booking protection
+export const createBooking = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const parsed = createBookingSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Validation failed.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const { facility_id, booking_date, time_slot } = parsed.data;
+    const facilityObjectId = parseObjectId(facility_id);
+
+    if (!facilityObjectId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid facility ID format.",
+      });
+      return;
+    }
+
+    const facility = await facilitiesCollection.findOne({
+      _id: facilityObjectId,
+    });
+
+    if (!facility) {
+      res.status(404).json({
+        success: false,
+        message: "Facility not found.",
+      });
+      return;
+    }
+
+    if (facility.owner_email === req.user.email) {
+      res.status(400).json({
+        success: false,
+        message: "You cannot book your own facility.",
+      });
+      return;
+    }
+
+    if (!facility.available_slots.includes(time_slot)) {
+      res.status(400).json({
+        success: false,
+        message: "Selected time slot is not available for this facility.",
+      });
+      return;
+    }
+
+    const existingBooking = await bookingsCollection.findOne({
+      facility_id: facilityObjectId,
+      booking_date,
+      time_slot,
+      status: { $in: ["pending", "confirmed"] },
+    });
+
+    if (existingBooking) {
+      res.status(409).json({
+        success: false,
+        message: "This time slot is already booked for the selected date.",
+      });
+      return;
+    }
+
+    const parsedSlot = parseTimeSlot(time_slot);
+
+    if (!parsedSlot) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid time slot format.",
+      });
+      return;
+    }
+
+    const hours = Number(
+      ((parsedSlot.endMinutes - parsedSlot.startMinutes) / 60).toFixed(2),
+    );
+    const totalPrice = Number((hours * facility.price_per_hour).toFixed(2));
+
+    const newBooking: BookingDocument = {
+      facility_id: facilityObjectId,
+      facility_name: facility.name,
+      user_email: req.user.email,
+      booking_date,
+      time_slot,
+      hours,
+      total_price: totalPrice,
+      status: "pending",
+      created_at: new Date(),
+    };
+
+    const result = await bookingsCollection.insertOne(newBooking);
+
+    await facilitiesCollection.updateOne(
+      { _id: facilityObjectId },
+      { $inc: { booking_count: 1 } },
+    );
+
+    res.status(201).json({
+      success: true,
+      message: "Booking created successfully.",
+      data: {
+        _id: result.insertedId,
+        ...newBooking,
+      },
+    });
+  } catch (error: unknown) {
+    // Catches race-condition collisions enforced by the unique_active_booking_slot index
+    if (error instanceof MongoServerError && error.code === 11000) {
+      res.status(409).json({
+        success: false,
+        message: "This time slot is already booked for the selected date.",
+      });
+      return;
+    }
+
+    next(error);
+  }
+};
+
+// GET /bookings/my-bookings â€” Protected list of bookings made by the logged-in user
+export const getMyBookings = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const parsed = bookingQuerySchema.safeParse(req.query);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query parameters.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const { status, page, limit } = parsed.data;
+    const filter: Filter<BookingDocument> = {
+      user_email: req.user.email,
+    };
+
+    if (status) {
+      filter.status = status;
+    }
+
+    const skip = (page - 1) * limit;
+
+    const [bookings, total] = await Promise.all([
+      bookingsCollection
+        .find(filter)
+        .sort({ created_at: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      bookingsCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: bookings,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// GET /bookings/owner-bookings â€” Protected list of bookings across facilities owned by the user
+export const getOwnerBookings = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const parsed = bookingQuerySchema.safeParse(req.query);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query parameters.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const { status, page, limit } = parsed.data;
+
+    const ownedFacilities = await facilitiesCollection
+      .find<{
+        _id: ObjectId;
+      }>({ owner_email: req.user.email }, { projection: { _id: 1 } })
+      .toArray();
+
+    if (ownedFacilities.length === 0) {
+      res.status(200).json({
+        success: true,
+        data: [],
+        pagination: {
+          total: 0,
+          page,
+          limit,
+          totalPages: 0,
+        },
+      });
+      return;
+    }
+
+    const facilityIds = ownedFacilities.map((facility) => facility._id);
+    const filter: Filter<BookingDocument> = {
+      facility_id: { $in: facilityIds },
+    };
+
+    if (status) {
+      filter.status = status;
+    }
+
+    const skip = (page - 1) * limit;
+
+    const [bookings, total] = await Promise.all([
+      bookingsCollection
+        .find(filter)
+        .sort({ created_at: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      bookingsCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: bookings,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// GET /bookings/admin/all â€” Admin-only paginated list of all platform bookings
+export const getAllBookings = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    if (req.user.role !== "admin") {
+      res.status(403).json({
+        success: false,
+        message: "Admin privileges required.",
+      });
+      return;
+    }
+
+    const parsed = bookingQuerySchema.safeParse(req.query);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query parameters.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const { status, page, limit } = parsed.data;
+    const filter: Filter<BookingDocument> = {};
+
+    if (status) {
+      filter.status = status;
+    }
+
+    const skip = (page - 1) * limit;
+
+    const [bookings, total] = await Promise.all([
+      bookingsCollection
+        .find(filter)
+        .sort({ created_at: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      bookingsCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: bookings,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// GET /bookings/booked-slots/:facilityId?booking_date=YYYY-MM-DD â€” Public active slots lookup
+export const getBookedSlots = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    const facilityObjectId = parseObjectId(req.params.facilityId);
+
+    if (!facilityObjectId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid facility ID format.",
+      });
+      return;
+    }
+
+    const parsed = bookedSlotsQuerySchema.safeParse(req.query);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query parameters.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const bookedDocs = await bookingsCollection
+      .find<Pick<BookingDocument, "time_slot">>(
+        {
+          facility_id: facilityObjectId,
+          booking_date: parsed.data.booking_date,
+          status: { $in: ["pending", "confirmed"] },
+        },
+        { projection: { time_slot: 1, _id: 0 } },
+      )
+      .toArray();
+
+    const bookedSlots = bookedDocs.map((doc) => doc.time_slot);
+
+    res.status(200).json({
+      success: true,
+      data: bookedSlots,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// PATCH /bookings/:id/status â€” Protected status transition (owner/admin confirms; booker/owner/admin cancels)
+export const updateBookingStatus = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const bookingObjectId = parseObjectId(req.params.id);
+
+    if (!bookingObjectId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid booking ID format.",
+      });
+      return;
+    }
+
+    const parsed = updateBookingStatusSchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Validation failed.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const { status } = parsed.data;
+
+    const booking = await bookingsCollection.findOne({ _id: bookingObjectId });
+
+    if (!booking) {
+      res.status(404).json({
+        success: false,
+        message: "Booking not found.",
+      });
+      return;
+    }
+
+    const facility = await facilitiesCollection.findOne({
+      _id: booking.facility_id,
+    });
+
+    const isBooker = booking.user_email === req.user.email;
+    const isOwner =
+      facility !== null && facility.owner_email === req.user.email;
+    const isAdmin = req.user.role === "admin";
+
+    if (status === "confirmed" && !isOwner && !isAdmin) {
+      res.status(403).json({
+        success: false,
+        message: "Only the facility owner or an admin can confirm a booking.",
+      });
+      return;
+    }
+
+    if (status === "cancelled" && !isBooker && !isOwner && !isAdmin) {
+      res.status(403).json({
+        success: false,
+        message: "You are not authorized to cancel this booking.",
+      });
+      return;
+    }
+
+    if (booking.status === "cancelled") {
+      res.status(400).json({
+        success: false,
+        message: "Cancelled bookings cannot be modified.",
+      });
+      return;
+    }
+
+    if (booking.status === status) {
+      res.status(400).json({
+        success: false,
+        message: `Booking is already ${status}.`,
+      });
+      return;
+    }
+
+    // Optimistic concurrency guard: only succeeds if status hasn't changed mid-request
+    const updated = await bookingsCollection.findOneAndUpdate(
+      { _id: bookingObjectId, status: booking.status },
+      { $set: { status } },
+      { returnDocument: "after" },
+    );
+
+    if (!updated) {
+      res.status(409).json({
+        success: false,
+        message:
+          "Booking status was already modified. Please refresh and try again.",
+      });
+      return;
+    }
+
+    if (status === "cancelled") {
+      await facilitiesCollection.updateOne(
+        { _id: booking.facility_id, booking_count: { $gt: 0 } },
+        { $inc: { booking_count: -1 } },
+      );
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Booking ${status} successfully.`,
+      data: updated,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\facility.controller.ts =====
+import type { NextFunction, Request, Response } from "express";
+import { ObjectId, type Filter, type Sort } from "mongodb";
+import { facilitiesCollection } from "../config/db";
+import type { FacilityDocument } from "../types/models";
+import {
+  createFacilitySchema,
+  facilityQuerySchema,
+  updateFacilitySchema,
+  type FacilityQueryInput,
+} from "../schemas/facility.schema";
+
+// Prevents special characters (e.g., "(", "+", "?") in user search input from breaking $regex
+const escapeRegex = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Strictly validates a 24-character hex MongoDB ObjectId
+const parseObjectId = (
+  rawId: string | string[] | undefined,
+): ObjectId | null => {
+  if (
+    typeof rawId !== "string" ||
+    !/^[a-fA-F0-9]{24}$/.test(rawId) ||
+    !ObjectId.isValid(rawId)
+  ) {
+    return null;
+  }
+
+  return new ObjectId(rawId);
+};
+
+// Exhaustive map: TS forces every sort option in facilityQuerySchema to exist here
+const SORT_MAP: Record<FacilityQueryInput["sort"], Sort> = {
+  newest: { created_at: -1 },
+  price_asc: { price_per_hour: 1 },
+  price_desc: { price_per_hour: -1 },
+  popular: { booking_count: -1, created_at: -1 },
+};
+
+// GET /facilities â€” Public browse with $regex search,$in types, price range, sort & pagination
+export const getFacilities = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    const parsed = facilityQuerySchema.safeParse(req.query);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query parameters.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const { search, facility_type, min_price, max_price, sort, page, limit } =
+      parsed.data;
+
+    const filter: Filter<FacilityDocument> = {};
+
+    if (search) {
+      const safeRegex = escapeRegex(search);
+      filter.$or = [
+        { name: { $regex: safeRegex, $options: "i" } },
+        { location: { $regex: safeRegex, $options: "i" } },
+        { facility_type: { $regex: safeRegex, $options: "i" } },
+      ];
+    }
+
+    if (facility_type && facility_type.length > 0) {
+      filter.facility_type = { $in: facility_type };
+    }
+
+    if (min_price !== undefined || max_price !== undefined) {
+      const priceCondition: { $gte?: number; $lte?: number } = {};
+      if (min_price !== undefined) priceCondition.$gte = min_price;
+      if (max_price !== undefined) priceCondition.$lte = max_price;
+      filter.price_per_hour = priceCondition;
+    }
+
+    const skip = (page - 1) * limit;
+    const sortOption = SORT_MAP[sort];
+
+    const [facilities, total] = await Promise.all([
+      facilitiesCollection
+        .find(filter)
+        .sort(sortOption)
+        .skip(skip)
+        .limit(limit)
+        .toArray(),
+      facilitiesCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: facilities,
+      pagination: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// GET /facilities/my-facilities â€” Protected list owned by the logged-in user
+export const getMyFacilities = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const facilities = await facilitiesCollection
+      .find({ owner_email: req.user.email })
+      .sort({ created_at: -1 })
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      data: facilities,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// GET /facilities/:id â€” Public single facility details
+export const getFacilityById = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    const objectId = parseObjectId(req.params.id);
+
+    if (!objectId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid facility ID format.",
+      });
+      return;
+    }
+
+    const facility = await facilitiesCollection.findOne({ _id: objectId });
+
+    if (!facility) {
+      res.status(404).json({
+        success: false,
+        message: "Facility not found.",
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      data: facility,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// POST /facilities â€” Protected facility creation
+export const createFacility = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const parsed = createFacilitySchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Validation failed.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const now = new Date();
+    const galleryImages =
+      parsed.data.images && parsed.data.images.length > 0
+        ? Array.from(new Set([parsed.data.image, ...parsed.data.images])).slice(
+            0,
+            6,
+          )
+        : [parsed.data.image];
+
+    const newFacility: FacilityDocument = {
+      ...parsed.data,
+      images: galleryImages,
+      amenities: parsed.data.amenities ?? [],
+      owner_email: req.user.email,
+      booking_count: 0,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const result = await facilitiesCollection.insertOne(newFacility);
+
+    res.status(201).json({
+      success: true,
+      message: "Facility created successfully.",
+      data: {
+        _id: result.insertedId,
+        ...newFacility,
+      },
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// PATCH /facilities/:id â€” Protected owner-or-admin partial update
+export const updateFacility = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const objectId = parseObjectId(req.params.id);
+
+    if (!objectId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid facility ID format.",
+      });
+      return;
+    }
+
+    const parsed = updateFacilitySchema.safeParse(req.body);
+
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Validation failed.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const existing = await facilitiesCollection.findOne({ _id: objectId });
+
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        message: "Facility not found.",
+      });
+      return;
+    }
+
+    const isAdmin = req.user.role === "admin";
+
+    if (existing.owner_email !== req.user.email && !isAdmin) {
+      res.status(403).json({
+        success: false,
+        message: "You are not authorized to update this facility.",
+      });
+      return;
+    }
+
+    const updateFilter = isAdmin
+      ? { _id: objectId }
+      : { _id: objectId, owner_email: req.user.email };
+
+    const updated = await facilitiesCollection.findOneAndUpdate(
+      updateFilter,
+      {
+        $set: {
+          ...parsed.data,
+          updated_at: new Date(),
+        },
+      },
+      { returnDocument: "after" },
+    );
+
+    if (!updated) {
+      res.status(404).json({
+        success: false,
+        message: "Facility not found.",
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Facility updated successfully.",
+      data: updated,
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+// DELETE /facilities/:id â€” Protected owner-or-admin deletion
+export const deleteFacility = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
+      return;
+    }
+
+    const objectId = parseObjectId(req.params.id);
+
+    if (!objectId) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid facility ID format.",
+      });
+      return;
+    }
+
+    const existing = await facilitiesCollection.findOne({ _id: objectId });
+
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        message: "Facility not found.",
+      });
+      return;
+    }
+
+    const isAdmin = req.user.role === "admin";
+
+    if (existing.owner_email !== req.user.email && !isAdmin) {
+      res.status(403).json({
+        success: false,
+        message: "You are not authorized to delete this facility.",
+      });
+      return;
+    }
+
+    const deleteFilter = isAdmin
+      ? { _id: objectId }
+      : { _id: objectId, owner_email: req.user.email };
+
+    const result = await facilitiesCollection.deleteOne(deleteFilter);
+
+    if (result.deletedCount === 0) {
+      res.status(404).json({
+        success: false,
+        message: "Facility not found.",
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Facility deleted successfully.",
+    });
+  } catch (error: unknown) {
+    next(error);
+  }
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\stats.controller.ts =====
+import type { NextFunction, Request, Response } from "express";
+import { ObjectId } from "mongodb";
+import { bookingsCollection, facilitiesCollection } from "../config/db";
+import { statsQuerySchema } from "../schemas/stats.schema";
+import type { BookingDocument, FacilityDocument } from "../types/models";
+
+const getWindowStart = (days: number): Date => {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - days);
+  d.setUTCHours(0, 0, 0, 0);
+  return d;
+};
+
+const isoDay = (date: Date): string => date.toISOString().slice(0, 10);
+
+// GET /stats/admin â€” platform-wide KPIs, trend, sport split, top venues
+export const getAdminStats = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user || req.user.role !== "admin") {
+      res
+        .status(403)
+        .json({ success: false, message: "Admin privileges required." });
+      return;
+    }
+
+    const parsed = statsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const windowDays = parsed.data.window ?? 30;
+    const windowStart = getWindowStart(windowDays);
+
+    // KPI cards
+    const [
+      totalRevenueAgg,
+      pendingAgg,
+      confirmedAgg,
+      activeVenues,
+      totalBookingsAgg,
+    ] = await Promise.all([
+      bookingsCollection
+        .aggregate<{
+          total: number;
+        }>([
+          {
+            $match: {
+              status: { $in: ["confirmed", "pending"] },
+              created_at: { $gte: windowStart },
+            },
+          },
+          { $group: { _id: null, total: { $sum: "$total_price" } } },
+        ])
+        .toArray(),
+      bookingsCollection.countDocuments({ status: "pending" }),
+      bookingsCollection.countDocuments({
+        status: "confirmed",
+        created_at: { $gte: windowStart },
+      }),
+      facilitiesCollection.countDocuments({}),
+      bookingsCollection.countDocuments({ created_at: { $gte: windowStart } }),
+    ]);
+
+    // Daily trend over the window
+    const trendAgg = await bookingsCollection
+      .aggregate<{
+        _id: string;
+        bookings: number;
+        revenue: number;
+      }>([
+        { $match: { created_at: { $gte: windowStart } } },
+        {
+          $group: {
+            _id: {
+              $dateToString: {
+                format: "%Y-%m-%d",
+                date: "$created_at",
+                timezone: "UTC",
+              },
+            },
+            bookings: { $sum: 1 },
+            revenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$status", ["confirmed", "pending"]] },
+                  "$total_price",
+                  0,
+                ],
+              },
+            },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ])
+      .toArray();
+
+    // Fill missing days so the chart has a continuous x-axis
+    const trendMap = new Map(trendAgg.map((r) => [r._id, r]));
+    const trend: Array<{ date: string; bookings: number; revenue: number }> =
+      [];
+    for (let i = windowDays - 1; i >= 0; i--) {
+      const d = new Date();
+      d.setUTCDate(d.getUTCDate() - i);
+      const key = isoDay(d);
+      const row = trendMap.get(key);
+      trend.push({
+        date: key,
+        bookings: row?.bookings ?? 0,
+        revenue: row?.revenue ?? 0,
+      });
+    }
+
+    // Bookings by sport type â€” join facilities via $lookup
+    const sportAgg = await bookingsCollection
+      .aggregate<{ _id: string; count: number; revenue: number }>([
+        { $match: { created_at: { $gte: windowStart } } },
+        {
+          $lookup: {
+            from: "facilities",
+            localField: "facility_id",
+            foreignField: "_id",
+            as: "facility",
+          },
+        },
+        { $unwind: "$facility" },
+        {
+          $group: {
+            _id: "$facility.facility_type",
+            count: { $sum: 1 },
+            revenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$status", ["confirmed", "pending"]] },
+                  "$total_price",
+                  0,
+                ],
+              },
+            },
+          },
+        },
+        { $sort: { count: -1 } },
+      ])
+      .toArray();
+
+    // Top 5 venues by bookings in window
+    const topVenuesAgg = await bookingsCollection
+      .aggregate<{
+        _id: ObjectId;
+        name: string;
+        bookings: number;
+        revenue: number;
+      }>([
+        { $match: { created_at: { $gte: windowStart } } },
+        {
+          $group: {
+            _id: "$facility_id",
+            name: { $first: "$facility_name" },
+            bookings: { $sum: 1 },
+            revenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$status", ["confirmed", "pending"]] },
+                  "$total_price",
+                  0,
+                ],
+              },
+            },
+          },
+        },
+        { $sort: { bookings: -1 } },
+        { $limit: 5 },
+      ])
+      .toArray();
+
+    res.status(200).json({
+      success: true,
+      data: {
+        window: windowDays,
+        kpis: {
+          totalRevenue: totalRevenueAgg[0]?.total ?? 0,
+          pendingApprovals: pendingAgg,
+          confirmedBookings: confirmedAgg,
+          activeVenues,
+          totalBookings: totalBookingsAgg,
+        },
+        trend,
+        bySport: sportAgg.map((r) => ({
+          sport: r._id,
+          count: r.count,
+          revenue: r.revenue,
+        })),
+        topVenues: topVenuesAgg.map((r) => ({
+          facility_id: r._id.toString(),
+          name: r.name,
+          bookings: r.bookings,
+          revenue: r.revenue,
+        })),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// GET /stats/owner â€” the logged-in user's owned-facility performance
+export const getOwnerStats = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res
+        .status(401)
+        .json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const parsed = statsQuerySchema.safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid query.",
+        errors: parsed.error.issues,
+      });
+      return;
+    }
+
+    const windowDays = parsed.data.window ?? 30;
+    const windowStart = getWindowStart(windowDays);
+
+    const ownedIds = await facilitiesCollection
+      .find<{
+        _id: ObjectId;
+      }>({ owner_email: req.user.email }, { projection: { _id: 1 } })
+      .toArray();
+
+    if (ownedIds.length === 0) {
+      res.status(200).json({
+        success: true,
+        data: {
+          window: windowDays,
+          kpis: {
+            totalRevenue: 0,
+            confirmedBookings: 0,
+            pendingBookings: 0,
+            totalFacilities: 0,
+          },
+          topFacilities: [],
+        },
+      });
+      return;
+    }
+
+    const ids = ownedIds.map((f) => f._id);
+
+    const [revenueAgg, confirmed, pending, topAgg] = await Promise.all([
+      bookingsCollection
+        .aggregate<{ total: number }>([
+          {
+            $match: {
+              facility_id: { $in: ids },
+              status: { $in: ["confirmed", "pending"] },
+              created_at: { $gte: windowStart },
+            },
+          },
+          { $group: { _id: null, total: { $sum: "$total_price" } } },
+        ])
+        .toArray(),
+      bookingsCollection.countDocuments({
+        facility_id: { $in: ids },
+        status: "confirmed",
+        created_at: { $gte: windowStart },
+      }),
+      bookingsCollection.countDocuments({
+        facility_id: { $in: ids },
+        status: "pending",
+      }),
+      bookingsCollection
+        .aggregate<{
+          _id: ObjectId;
+          name: string;
+          bookings: number;
+          revenue: number;
+        }>([
+          {
+            $match: {
+              facility_id: { $in: ids },
+              created_at: { $gte: windowStart },
+            },
+          },
+          {
+            $group: {
+              _id: "$facility_id",
+              name: { $first: "$facility_name" },
+              bookings: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$status", ["confirmed", "pending"]] },
+                    "$total_price",
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { revenue: -1 } },
+          { $limit: 5 },
+        ])
+        .toArray(),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        window: windowDays,
+        kpis: {
+          totalRevenue: revenueAgg[0]?.total ?? 0,
+          confirmedBookings: confirmed,
+          pendingBookings: pending,
+          totalFacilities: ids.length,
+        },
+        topFacilities: topAgg.map((r) => ({
+          facility_id: r._id.toString(),
+          name: r.name,
+          bookings: r.bookings,
+          revenue: r.revenue,
+        })),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// GET /stats/customer â€” the logged-in user's own booking summary
+export const getCustomerStats = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res
+        .status(401)
+        .json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const email = req.user.email;
+    const today = new Date().toISOString().slice(0, 10);
+
+    const [upcomingAgg, allAgg, monthlyAgg] = await Promise.all([
+      // Upcoming confirmed bookings
+      bookingsCollection.countDocuments({
+        user_email: email,
+        status: "confirmed",
+        booking_date: { $gte: today },
+      }),
+      // Aggregate over all of the user's bookings
+      bookingsCollection
+        .aggregate<{ hours: number; spent: number; totalBookings: number }>([
+          { $match: { user_email: email } },
+          {
+            $group: {
+              _id: null,
+              hours: { $sum: "$hours" },
+              spent: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", "confirmed"] }, "$total_price", 0],
+                },
+              },
+              totalBookings: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray(),
+      // Monthly activity for the last 6 months
+      bookingsCollection
+        .aggregate<{ _id: string; count: number; spent: number }>([
+          { $match: { user_email: email } },
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: "%Y-%m",
+                  date: "$created_at",
+                  timezone: "UTC",
+                },
+              },
+              count: { $sum: 1 },
+              spent: {
+                $sum: {
+                  $cond: [{ $eq: ["$status", "confirmed"] }, "$total_price", 0],
+                },
+              },
+            },
+          },
+          { $sort: { _id: 1 } },
+          { $limit: 6 },
+        ])
+        .toArray(),
+    ]);
+
+    const totals = allAgg[0] ?? { hours: 0, spent: 0, totalBookings: 0 };
+
+    res.status(200).json({
+      success: true,
+      data: {
+        kpis: {
+          upcomingMatches: upcomingAgg,
+          totalHoursPlayed: Number(totals.hours.toFixed(2)),
+          totalSpent: Number(totals.spent.toFixed(2)),
+          totalBookings: totals.totalBookings,
+        },
+        monthlyActivity: monthlyAgg.map((r) => ({
+          month: r._id,
+          count: r.count,
+          spent: r.spent,
+        })),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\upload.controller.ts =====
+import type { NextFunction, Request, Response } from "express";
+import { cloudinary } from "../config/cloudinary";
+
+type UploadedFile = {
+  buffer: Buffer;
+  mimetype: string;
+  size: number;
+};
+
+const MAX_BYTES = 5 * 1024 * 1024;
+const ALLOWED_MIME = ["image/jpeg", "image/png", "image/webp", "image/avif"];
+
+const uploadBufferToCloudinary = (
+  buffer: Buffer,
+): Promise<{
+  secure_url: string;
+  public_id: string;
+  width: number;
+  height: number;
+}> =>
+  new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      {
+        folder: "sportnest/facilities",
+        resource_type: "image",
+        allowed_formats: ["jpg", "jpeg", "png", "webp", "avif"],
+        transformation: [
+          { width: 1600, crop: "limit", quality: "auto", fetch_format: "auto" },
+        ],
+      },
+      (err, result) => {
+        if (err || !result) return reject(err ?? new Error("Upload failed."));
+        resolve({
+          secure_url: result.secure_url,
+          public_id: result.public_id,
+          width: result.width,
+          height: result.height,
+        });
+      },
+    );
+    stream.end(buffer);
+  });
+
+// POST /uploads â€” protected, accepts 1â€“6 image files under "files"
+export const uploadImages = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res
+        .status(401)
+        .json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const files = (req.files as UploadedFile[] | undefined) ?? [];
+
+    if (files.length === 0) {
+      res.status(400).json({ success: false, message: "No files provided." });
+      return;
+    }
+
+    if (files.length > 6) {
+      res.status(400).json({
+        success: false,
+        message: "You can upload at most 6 images per request.",
+      });
+      return;
+    }
+
+    for (const file of files) {
+      if (!ALLOWED_MIME.includes(file.mimetype)) {
+        res.status(400).json({
+          success: false,
+          message: `Unsupported file type: ${file.mimetype}`,
+        });
+        return;
+      }
+      if (file.size > MAX_BYTES) {
+        res.status(400).json({
+          success: false,
+          message: "Each image must be under 5 MB.",
+        });
+        return;
+      }
+    }
+
+    const results = await Promise.all(
+      files.map((file) => uploadBufferToCloudinary(file.buffer)),
+    );
+
+    res.status(200).json({
+      success: true,
+      data: results.map((r) => ({
+        url: r.secure_url,
+        public_id: r.public_id,
+        width: r.width,
+        height: r.height,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// DELETE /uploads/:publicId â€” protected, best-effort cleanup
+export const deleteImage = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    if (!req.user) {
+      res
+        .status(401)
+        .json({ success: false, message: "Authentication required." });
+      return;
+    }
+
+    const raw = req.params.publicId;
+    const publicId = Array.isArray(raw) ? raw.join("/") : raw;
+
+    if (!publicId || !publicId.startsWith("sportnest/")) {
+      res.status(400).json({ success: false, message: "Invalid public id." });
+      return;
+    }
+
+    await cloudinary.uploader.destroy(publicId, { invalidate: true });
+    res.status(200).json({ success: true, message: "Image deleted." });
+  } catch (err) {
+    next(err);
+  }
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\index.ts =====
+import dns from "node:dns";
+if (process.env.NODE_ENV !== "production") {
+  dns.setServers(["8.8.8.8", "8.8.4.4"]);
+}
+
+import express, {
+  type Express,
+  type Request,
+  type Response,
+  type NextFunction,
+} from "express";
+import cors from "cors";
+import helmet from "helmet";
+import cookieParser from "cookie-parser";
+import rateLimit from "express-rate-limit";
+import { env } from "./config/env";
+import { connectToMongoDB } from "./config/db";
+import authRoutes from "./routes/auth.routes";
+import facilityRoutes from "./routes/facility.routes";
+import bookingRoutes from "./routes/booking.routes";
+import statsRoutes from "./routes/stats.routes";
+import uploadRoutes from "./routes/upload.routes";
+
+const app: Express = express();
+
+// Trust Vercel's reverse proxy in production so rate limiting reads real client IPs
+if (env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
+
+const allowedOrigins = Array.from(
+  new Set(
+    env.NODE_ENV === "production"
+      ? [env.CLIENT_URL]
+      : [env.CLIENT_URL, "http://localhost:3000"],
+  ),
+);
+
+// Security & core middleware
+app.use(helmet());
+app.use(
+  cors({
+    origin: allowedOrigins,
+    credentials: true,
+    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  }),
+);
+
+app.use(
+  rateLimit({
+    windowMs: 60 * 1000,
+    limit: 100,
+    message: {
+      success: false,
+      message: "Too many requests. Please try again later.",
+    },
+  }),
+);
+
+app.use(express.json());
+app.use(cookieParser());
+
+// Request logger middleware
+app.use((req: Request, _res: Response, next: NextFunction): void => {
+  console.log(`${req.method} ${req.url}`);
+  next();
+});
+
+// Health check route (runs WITHOUT waiting on MongoDB)
+app.get("/", (_req: Request, res: Response): void => {
+  res.status(200).json({
+    success: true,
+    message: "SportNest server is running.",
+  });
+});
+
+// Database connection middleware (runs for all API routes below)
+app.use(
+  async (_req: Request, _res: Response, next: NextFunction): Promise<void> => {
+    try {
+      await connectToMongoDB();
+      next();
+    } catch (error: unknown) {
+      next(error);
+    }
+  },
+);
+
+// API Routes
+app.use("/auth", authRoutes);
+app.use("/facilities", facilityRoutes);
+app.use("/bookings", bookingRoutes);
+app.use("/stats", statsRoutes);
+app.use("/uploads", uploadRoutes);
+
+// 404 Not Found handler (JSON instead of Express default HTML)
+app.use((_req: Request, res: Response): void => {
+  res.status(404).json({
+    success: false,
+    message: "Route not found.",
+  });
+});
+
+// Global Error Handler (Express requires all 4 parameters to recognize error middleware)
+app.use(
+  (err: unknown, _req: Request, res: Response, _next: NextFunction): void => {
+    if (err instanceof SyntaxError && "status" in err && err.status === 400) {
+      res.status(400).json({
+        success: false,
+        message: "Invalid JSON payload.",
+      });
+      return;
+    }
+
+    const message =
+      err instanceof Error ? err.message : "Internal server error.";
+    console.error("Unhandled server error:", err);
+
+    res.status(500).json({
+      success: false,
+      message:
+        env.NODE_ENV === "production" ? "Internal server error." : message,
+    });
+  },
+);
+
+export default app;
+
+if (env.NODE_ENV !== "production") {
+  app.listen(env.PORT, () => {
+    console.log(`SportNest server listening on http://localhost:${env.PORT}`);
+  });
+}
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\middleware\auth.middleware.ts =====
+import type { Request, Response, NextFunction } from "express";
+import {
+  createRemoteJWKSet,
+  jwtVerify,
+  SignJWT,
+  type JWTPayload,
+} from "jose-cjs";
+import { env } from "../config/env";
+import type { AuthUser, UserRole } from "../types/express";
+
+export const AUTH_COOKIE_NAME = "sportnest_token";
+
+// Better Auth public keys (verifies tokens issued by Next.js)
+const betterAuthJWKS = createRemoteJWKSet(
+  new URL(`${env.CLIENT_URL}/api/auth/jwks`),
+);
+
+// Symmetric secret key (signs & verifies our HttpOnly cookie JWT)
+const cookieSecretKey: Uint8Array = new TextEncoder().encode(env.JWT_SECRET);
+
+const resolveUserRole = (email: string): UserRole =>
+  env.ADMIN_EMAILS.includes(email.toLowerCase()) ? "admin" : "user";
+
+const extractAuthUser = (payload: JWTPayload): AuthUser | null => {
+  const id = typeof payload.sub === "string" ? payload.sub.trim() : "";
+  const email =
+    typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+  const name = typeof payload.name === "string" ? payload.name.trim() : "";
+
+  if (!id || !email) {
+    return null;
+  }
+
+  const role = resolveUserRole(email);
+  return name ? { id, email, name, role } : { id, email, role };
+};
+
+export const verifyBetterAuthToken = async (
+  token: string,
+): Promise<AuthUser | null> => {
+  const { payload } = await jwtVerify(token, betterAuthJWKS, {
+    issuer: env.CLIENT_URL,
+    audience: env.CLIENT_URL,
+  });
+
+  return extractAuthUser(payload);
+};
+
+export const signCookieToken = async (user: AuthUser): Promise<string> => {
+  return new SignJWT({
+    email: user.email,
+    ...(user.name ? { name: user.name } : {}),
+  })
+    .setProtectedHeader({ alg: "HS256" })
+    .setSubject(user.id)
+    .setIssuedAt()
+    .setExpirationTime("7d")
+    .sign(cookieSecretKey);
+};
+
+const verifyCookieToken = async (token: string): Promise<AuthUser | null> => {
+  const { payload } = await jwtVerify(token, cookieSecretKey, {
+    algorithms: ["HS256"],
+  });
+
+  return extractAuthUser(payload);
+};
+
+export const verifyToken = async (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    // 1. Primary: HttpOnly JWT cookie
+    const rawCookie: unknown = req.cookies?.[AUTH_COOKIE_NAME];
+
+    if (typeof rawCookie === "string" && rawCookie.length > 0) {
+      const user = await verifyCookieToken(rawCookie);
+
+      if (!user) {
+        res.status(401).json({
+          success: false,
+          message: "Invalid authentication token.",
+        });
+        return;
+      }
+
+      req.user = user;
+      next();
+      return;
+    }
+
+    // 2. Fallback: Better Auth Bearer header (for Next.js Server Components)
+    const authHeader = req.headers.authorization;
+    const bearerToken = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1];
+
+    if (bearerToken) {
+      const user = await verifyBetterAuthToken(bearerToken);
+
+      if (!user) {
+        res.status(401).json({
+          success: false,
+          message: "Invalid authentication token.",
+        });
+        return;
+      }
+
+      req.user = user;
+      next();
+      return;
+    }
+
+    res.status(401).json({
+      success: false,
+      message: "Authentication required.",
+    });
+  } catch (error: unknown) {
+    const message =
+      error instanceof Error ? error.message : "Unknown JWT error";
+    console.error("JWT verification failed:", message);
+
+    res.status(401).json({
+      success: false,
+      message: "Invalid or expired authentication token.",
+    });
+  }
+};
+
+export const requireAdmin = (
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void => {
+  if (!req.user) {
+    res.status(401).json({
+      success: false,
+      message: "Authentication required.",
+    });
+    return;
+  }
+
+  if (req.user.role !== "admin") {
+    res.status(403).json({
+      success: false,
+      message: "Admin privileges required.",
+    });
+    return;
+  }
+
+  next();
+};
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\routes\auth.routes.ts =====
+import express, { type Router } from "express";
+import {
+  clearJwtCookie,
+  getCurrentUser,
+  issueJwtCookie,
+} from "../controllers/auth.controller";
+import { verifyToken } from "../middleware/auth.middleware";
+
+const router: Router = express.Router();
+
+router.post("/jwt", issueJwtCookie);
+router.post("/logout", clearJwtCookie);
+router.get("/me", verifyToken, getCurrentUser);
+
+export default router;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\routes\booking.routes.ts =====
+import express, { type Router } from "express";
+import rateLimit from "express-rate-limit";
+import {
+  createBooking,
+  getAllBookings,
+  getBookedSlots,
+  getMyBookings,
+  getOwnerBookings,
+  updateBookingStatus,
+} from "../controllers/booking.controller";
+import { requireAdmin, verifyToken } from "../middleware/auth.middleware";
+
+const router: Router = express.Router();
+
+// Tighter rate limit for booking creation and status updates (20 requests/minute)
+const bookingWriteLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 20,
+  message: {
+    success: false,
+    message: "Too many booking requests. Please slow down and try again.",
+  },
+});
+
+// Protected booking lists (static paths kept above dynamic :param paths)
+router.get("/my-bookings", verifyToken, getMyBookings);
+router.get("/owner-bookings", verifyToken, getOwnerBookings);
+router.get("/admin/all", verifyToken, requireAdmin, getAllBookings);
+
+// Public availability lookup so guests can see taken slots before signing in
+router.get("/booked-slots/:facilityId", getBookedSlots);
+
+// Protected write routes (rate limit -> JWT verification -> controller)
+router.post("/", bookingWriteLimiter, verifyToken, createBooking);
+router.patch(
+  "/:id/status",
+  bookingWriteLimiter,
+  verifyToken,
+  updateBookingStatus,
+);
+
+export default router;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\routes\facility.routes.ts =====
+import express, { type Router } from "express";
+import rateLimit from "express-rate-limit";
+import {
+  createFacility,
+  deleteFacility,
+  getFacilities,
+  getFacilityById,
+  getMyFacilities,
+  updateFacility,
+} from "../controllers/facility.controller";
+import { requireAdmin, verifyToken } from "../middleware/auth.middleware";
+
+const router: Router = express.Router();
+
+const writeLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 20,
+  message: {
+    success: false,
+    message: "Too many write requests. Please slow down and try again.",
+  },
+});
+
+// Public browse
+router.get("/", getFacilities);
+
+// Protected admin list (used by AdminDashboard "All Venues" tab)
+router.get("/my-facilities", verifyToken, getMyFacilities);
+
+// Public single facility
+router.get("/:id", getFacilityById);
+
+// Admin-only writes
+router.post("/", writeLimiter, verifyToken, requireAdmin, createFacility);
+router.patch("/:id", writeLimiter, verifyToken, requireAdmin, updateFacility);
+router.delete("/:id", writeLimiter, verifyToken, requireAdmin, deleteFacility);
+
+export default router;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\routes\stats.routes.ts =====
+import express, { type Router } from "express";
+import {
+  getAdminStats,
+  getCustomerStats,
+  getOwnerStats,
+} from "../controllers/stats.controller";
+import { requireAdmin, verifyToken } from "../middleware/auth.middleware";
+
+const router: Router = express.Router();
+
+router.get("/admin", verifyToken, requireAdmin, getAdminStats);
+router.get("/owner", verifyToken, getOwnerStats);
+router.get("/customer", verifyToken, getCustomerStats);
+
+export default router;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\routes\upload.routes.ts =====
+import express, { type Router } from "express";
+import multer from "multer";
+import rateLimit from "express-rate-limit";
+import { requireAdmin, verifyToken } from "../middleware/auth.middleware";
+import { deleteImage, uploadImages } from "../controllers/upload.controller";
+
+const router: Router = express.Router();
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 6 },
+});
+
+const uploadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  message: {
+    success: false,
+    message: "Too many uploads. Please slow down and try again.",
+  },
+});
+
+router.post(
+  "/",
+  uploadLimiter,
+  verifyToken,
+  requireAdmin,
+  upload.array("files", 6),
+  uploadImages,
+);
+
+router.delete(
+  "/{*publicId}",
+  uploadLimiter,
+  verifyToken,
+  requireAdmin,
+  deleteImage,
+);
+
+export default router;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\schemas\booking.schema.ts =====
+import { z } from "zod";
+import type { BookingStatus } from "../types/models";
+import { timeSlotSchema } from "./facility.schema";
+
+export const BOOKING_STATUSES = [
+  "pending",
+  "confirmed",
+  "cancelled",
+] as const satisfies readonly BookingStatus[];
+
+export const UPDATABLE_BOOKING_STATUSES = [
+  "confirmed",
+  "cancelled",
+] as const satisfies readonly BookingStatus[];
+
+const objectIdRegex = /^[a-fA-F0-9]{24}$/;
+const isoDateRegex = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+const isValidCalendarDate = (value: string): boolean => {
+  const match = isoDateRegex.exec(value);
+  if (!match) return false;
+
+  const [, yearStr, monthStr, dayStr] = match;
+  if (!yearStr || !monthStr || !dayStr) return false;
+
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+
+  // Guard against JS Date rollover (e.g., "2026-02-31" silently becoming March 3)
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+};
+
+const getTodayUtcDateString = (): string => {
+  return new Date().toISOString().slice(0, 10);
+};
+
+// Validates "YYYY-MM-DD" format and real calendar dates (including leap years)
+const calendarDateSchema = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    if (!isoDateRegex.test(value)) {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Booking date must follow "YYYY-MM-DD" format.',
+      });
+      return;
+    }
+
+    if (!isValidCalendarDate(value)) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Booking date is not a valid calendar date.",
+      });
+    }
+  });
+
+// 1. Validates POST /bookings (also rejects past dates)
+export const createBookingSchema = z.object({
+  facility_id: z
+    .string()
+    .trim()
+    .regex(objectIdRegex, "Invalid facility ID format."),
+  booking_date: calendarDateSchema.refine(
+    (date) => date >= getTodayUtcDateString(),
+    {
+      message: "Booking date cannot be in the past.",
+    },
+  ),
+  time_slot: timeSlotSchema,
+});
+
+// 2. Validates PATCH /bookings/:id/status (prevents reverting back to "pending")
+export const updateBookingStatusSchema = z.object({
+  status: z.enum(UPDATABLE_BOOKING_STATUSES),
+});
+
+// Turns empty query param (?status=) into undefined before enum validation
+const optionalStatusParam = z.preprocess(
+  (val: unknown) => (val === "" ? undefined : val),
+  z.enum(BOOKING_STATUSES).optional(),
+);
+
+// 3. Validates GET /bookings/my-bookings & GET /bookings/owner-bookings query strings
+export const bookingQuerySchema = z.object({
+  status: optionalStatusParam,
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+});
+
+// 4. Validates GET /bookings/booked-slots/:facilityId?booking_date=YYYY-MM-DD
+export const bookedSlotsQuerySchema = z.object({
+  booking_date: calendarDateSchema,
+});
+
+export type CreateBookingInput = z.infer<typeof createBookingSchema>;
+export type UpdateBookingStatusInput = z.infer<
+  typeof updateBookingStatusSchema
+>;
+export type BookingQueryInput = z.infer<typeof bookingQuerySchema>;
+export type BookedSlotsQueryInput = z.infer<typeof bookedSlotsQuerySchema>;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\schemas\facility.schema.ts =====
+import { z } from "zod";
+
+export const FACILITY_TYPES = [
+  "Football Turf",
+  "Cricket Pitch",
+  "Badminton Court",
+  "Basketball Court",
+  "Tennis Court",
+  "Swimming Pool",
+  "Indoor Arena",
+  "Gym & Fitness",
+] as const;
+
+export type FacilityType = (typeof FACILITY_TYPES)[number];
+
+export const FACILITY_AMENITIES = [
+  "Floodlights",
+  "Parking",
+  "Locker Room",
+  "Drinking Water",
+  "Washroom",
+  "First Aid",
+  "Air Conditioning",
+  "Equipment Rental",
+  "Spectator Seating",
+  "Wi-Fi",
+] as const;
+
+export type FacilityAmenity = (typeof FACILITY_AMENITIES)[number];
+
+export const timeSlotRegex = /^(\d{2}):(\d{2})\s*-\s*(\d{2}):(\d{2})$/;
+
+export const parseTimeSlot = (
+  slot: string,
+): { normalized: string; startMinutes: number; endMinutes: number } | null => {
+  const match = timeSlotRegex.exec(slot);
+  if (!match) return null;
+
+  const [, startH, startM, endH, endM] = match;
+  if (!startH || !startM || !endH || !endM) return null;
+
+  const startHour = Number(startH);
+  const startMin = Number(startM);
+  const endHour = Number(endH);
+  const endMin = Number(endM);
+
+  const isValidStart =
+    startHour >= 0 && startHour <= 23 && startMin >= 0 && startMin <= 59;
+  const isValidEnd =
+    (endHour >= 0 && endHour <= 23 && endMin >= 0 && endMin <= 59) ||
+    (endHour === 24 && endMin === 0);
+
+  if (!isValidStart || !isValidEnd) return null;
+
+  return {
+    normalized: `${startH}:${startM} - ${endH}:${endM}`,
+    startMinutes: startHour * 60 + startMin,
+    endMinutes: endHour * 60 + endMin,
+  };
+};
+
+// Format + valid 24-hour clock time + end time after start time + normalized spacing
+export const timeSlotSchema = z
+  .string()
+  .trim()
+  .superRefine((slot, ctx) => {
+    if (!timeSlotRegex.test(slot)) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          'Each slot must follow "HH:MM - HH:MM" format (e.g., "08:00 - 09:00").',
+      });
+      return;
+    }
+
+    const parsed = parseTimeSlot(slot);
+    if (!parsed) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          'Invalid clock time. Use 24-hour format ("00:00" to "23:59", or "24:00" for end time).',
+      });
+      return;
+    }
+
+    if (parsed.endMinutes <= parsed.startMinutes) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Slot end time must be later than start time.",
+      });
+    }
+  })
+  .transform((slot) => parseTimeSlot(slot)?.normalized ?? slot);
+
+// 1. Validates POST /facilities
+export const createFacilitySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(3, "Facility name must be at least 3 characters.")
+    .max(100, "Facility name must be at most 100 characters."),
+  facility_type: z.enum(FACILITY_TYPES),
+  image: z.string().trim().url("Image must be a valid URL."),
+  images: z
+    .array(z.string().trim().url("Each gallery image must be a valid URL."))
+    .max(6, "You can add at most 6 gallery images.")
+    .optional(),
+  amenities: z
+    .array(z.enum(FACILITY_AMENITIES))
+    .max(FACILITY_AMENITIES.length)
+    .optional(),
+  location: z
+    .string()
+    .trim()
+    .min(3, "Location must be at least 3 characters.")
+    .max(150, "Location must be at most 150 characters."),
+  price_per_hour: z.coerce
+    .number()
+    .positive("Price per hour must be greater than 0.")
+    .max(100000, "Price per hour is too high."),
+  capacity: z.coerce
+    .number()
+    .int("Capacity must be a whole number.")
+    .min(1, "Capacity must be at least 1 person.")
+    .max(500, "Capacity must be at most 500 people."),
+  available_slots: z
+    .array(timeSlotSchema)
+    .min(1, "Provide at least one available time slot.")
+    .max(24, "You can list at most 24 time slots.")
+    .refine((slots) => new Set(slots).size === slots.length, {
+      message: "Duplicate time slots are not allowed.",
+    }),
+  description: z
+    .string()
+    .trim()
+    .min(10, "Description must be at least 10 characters.")
+    .max(2000, "Description must be at most 2000 characters."),
+});
+
+// 2. Validates PATCH /facilities/:id (every field optional, at least 1 required)
+export const updateFacilitySchema = createFacilitySchema
+  .partial()
+  .refine((data) => Object.keys(data).length > 0, {
+    message: "Provide at least one field to update.",
+  });
+
+// Helper: turns empty query params (?min_price=) into undefined before coercing to number
+const optionalPriceParam = z.preprocess(
+  (val: unknown) => (val === "" ? undefined : val),
+  z.coerce.number().min(0, "Price cannot be negative.").optional(),
+);
+
+// 3. Validates GET /facilities query strings
+export const facilityQuerySchema = z
+  .object({
+    search: z.string().trim().max(100).optional(),
+    facility_type: z
+      .string()
+      .trim()
+      .optional()
+      .transform((val) => {
+        if (!val) return undefined;
+        const items = val
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean);
+        return items.length > 0 ? items : undefined;
+      })
+      .pipe(z.array(z.enum(FACILITY_TYPES)).optional()),
+    min_price: optionalPriceParam,
+    max_price: optionalPriceParam,
+    sort: z
+      .enum(["newest", "price_asc", "price_desc", "popular"])
+      .default("newest"),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(50).default(12),
+  })
+  .refine(
+    (data) =>
+      data.min_price === undefined ||
+      data.max_price === undefined ||
+      data.min_price <= data.max_price,
+    {
+      message: "min_price cannot be greater than max_price.",
+      path: ["min_price"],
+    },
+  );
+
+export type CreateFacilityInput = z.infer<typeof createFacilitySchema>;
+export type UpdateFacilityInput = z.infer<typeof updateFacilitySchema>;
+export type FacilityQueryInput = z.infer<typeof facilityQuerySchema>;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\schemas\stats.schema.ts =====
+import { z } from "zod";
+
+const optionalWindow = z.preprocess(
+  (val: unknown) => (val === "" || val === undefined ? undefined : val),
+  z.coerce
+    .number()
+    .int()
+    .refine((v) => [7, 30, 90].includes(v), {
+      message: "window must be 7, 30, or 90 (days).",
+    })
+    .optional(),
+);
+
+export const statsQuerySchema = z.object({
+  window: optionalWindow,
+});
+
+export type StatsQueryInput = z.infer<typeof statsQuerySchema>;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\scripts\seed.ts =====
+import dns from "node:dns";
+if (process.env.NODE_ENV !== "production") {
+  dns.setServers(["8.8.8.8", "8.8.4.4"]);
+}
+
+import type { MongoClient } from "mongodb";
+import { connectToMongoDB, facilitiesCollection } from "../config/db";
+import {
+  createFacilitySchema,
+  type CreateFacilityInput,
+} from "../schemas/facility.schema";
+import type { FacilityDocument } from "../types/models";
+
+const SEED_OWNER_EMAIL = "owner@sportnest.demo";
+
+const SEED_FACILITIES: CreateFacilityInput[] = [
+  {
+    name: "Dhanmondi Kickoff Arena",
+    facility_type: "Football Turf",
+    image:
+      "https://placehold.co/800x500/0f172a/22c55e.png?text=Dhanmondi+Kickoff+Arena",
+    location: "Dhanmondi 27, Dhaka",
+    price_per_hour: 2800,
+    capacity: 14,
+    available_slots: [
+      "07:00 - 08:30",
+      "16:00 - 17:30",
+      "18:00 - 19:30",
+      "20:00 - 21:30",
+    ],
+    description:
+      "FIFA-grade 7-a-side artificial football turf with floodlights, shaded dugout seating, and drinking water stations.",
+  },
+  {
+    name: "Mirpur Premier Cricket Nets",
+    facility_type: "Cricket Pitch",
+    image:
+      "https://placehold.co/800x500/0f172a/38bdf8.png?text=Mirpur+Cricket+Nets",
+    location: "Mirpur 10, Dhaka",
+    price_per_hour: 1800,
+    capacity: 12,
+    available_slots: [
+      "06:30 - 08:00",
+      "08:30 - 10:00",
+      "15:00 - 16:30",
+      "17:00 - 18:30",
+    ],
+    description:
+      "Full-length turf and astro practice pitches equipped with high-visibility netting and optional bowling machine access.",
+  },
+  {
+    name: "Banani Smash Badminton Hall",
+    facility_type: "Badminton Court",
+    image:
+      "https://placehold.co/800x500/0f172a/f59e0b.png?text=Banani+Badminton+Hall",
+    location: "Road 11, Banani, Dhaka",
+    price_per_hour: 900,
+    capacity: 4,
+    available_slots: [
+      "07:00 - 08:00",
+      "08:00 - 09:00",
+      "18:00 - 19:00",
+      "19:00 - 20:00",
+      "20:00 - 21:00",
+    ],
+    description:
+      "Air-conditioned indoor badminton hall with cushioned PVC tournament mats, anti-glare LED lighting, and locker rooms.",
+  },
+  {
+    name: "Uttara Hoops Pro Court",
+    facility_type: "Basketball Court",
+    image:
+      "https://placehold.co/800x500/0f172a/f97316.png?text=Uttara+Hoops+Court",
+    location: "Sector 7, Uttara, Dhaka",
+    price_per_hour: 1500,
+    capacity: 10,
+    available_slots: ["07:00 - 08:30", "16:30 - 18:00", "18:30 - 20:00"],
+    description:
+      "Full-size acrylic outdoor basketball court featuring tempered glass backboards, scoreboard stand, and evening floodlights.",
+  },
+  {
+    name: "Gulshan Clay Tennis Club",
+    facility_type: "Tennis Court",
+    image:
+      "https://placehold.co/800x500/0f172a/ef4444.png?text=Gulshan+Tennis+Club",
+    location: "Gulshan 2, Dhaka",
+    price_per_hour: 2200,
+    capacity: 4,
+    available_slots: [
+      "06:00 - 07:30",
+      "08:00 - 09:30",
+      "16:00 - 17:30",
+      "18:00 - 19:30",
+    ],
+    description:
+      "Well-maintained red clay singles and doubles court with perimeter windbreaks, ball-boy service on request, and lounge area.",
+  },
+  {
+    name: "Bashundhara Olympic Lap Pool",
+    facility_type: "Swimming Pool",
+    image:
+      "https://placehold.co/800x500/0f172a/06b6d4.png?text=Bashundhara+Lap+Pool",
+    location: "Block D, Bashundhara R/A, Dhaka",
+    price_per_hour: 1200,
+    capacity: 20,
+    available_slots: [
+      "06:00 - 07:00",
+      "07:30 - 08:30",
+      "16:00 - 17:00",
+      "17:30 - 18:30",
+    ],
+    description:
+      "Temperature-controlled 25-meter lap pool with lane ropes, certified lifeguards on duty, and clean shower facilities.",
+  },
+  {
+    name: "Mohammadpur Multi-Sport Dome",
+    facility_type: "Indoor Arena",
+    image:
+      "https://placehold.co/800x500/0f172a/a855f7.png?text=Mohammadpur+Indoor+Dome",
+    location: "Tajmahal Road, Mohammadpur, Dhaka",
+    price_per_hour: 3500,
+    capacity: 24,
+    available_slots: [
+      "09:00 - 11:00",
+      "14:00 - 16:00",
+      "17:00 - 19:00",
+      "19:30 - 21:30",
+    ],
+    description:
+      "All-weather enclosed multi-sport dome suited for futsal, handball, and corporate tournaments with spectator bleachers.",
+  },
+  {
+    name: "Motijheel IronCore Fitness Studio",
+    facility_type: "Gym & Fitness",
+    image:
+      "https://placehold.co/800x500/0f172a/eab308.png?text=Motijheel+Fitness+Studio",
+    location: "Dilkusha, Motijheel, Dhaka",
+    price_per_hour: 600,
+    capacity: 15,
+    available_slots: [
+      "06:00 - 07:30",
+      "08:00 - 09:30",
+      "17:00 - 18:30",
+      "19:00 - 20:30",
+    ],
+    description:
+      "Strength and conditioning studio with squat racks, bumper plates, rowing machines, and open turf warm-up lanes.",
+  },
+];
+
+const seedFacilities = async (): Promise<void> => {
+  let client: MongoClient | null = null;
+
+  try {
+    client = await connectToMongoDB();
+
+    let insertedCount = 0;
+    let skippedCount = 0;
+
+    for (const rawFacility of SEED_FACILITIES) {
+      const validated = createFacilitySchema.parse(rawFacility);
+      const now = new Date();
+
+      const document: FacilityDocument = {
+        ...validated,
+        owner_email: SEED_OWNER_EMAIL,
+        booking_count: 0,
+        created_at: now,
+        updated_at: now,
+      };
+
+      const result = await facilitiesCollection.updateOne(
+        { name: document.name, owner_email: document.owner_email },
+        { $setOnInsert: document },
+        { upsert: true },
+      );
+
+      if (result.upsertedCount > 0) {
+        insertedCount += 1;
+      } else {
+        skippedCount += 1;
+      }
+    }
+
+    console.log(
+      `Seed complete. Inserted: ${insertedCount}, Skipped (already existed): ${skippedCount}`,
+    );
+  } finally {
+    if (client) {
+      await client.close();
+      console.log("MongoDB connection closed.");
+    }
+  }
+};
+
+seedFacilities().catch((error: unknown) => {
+  console.error("Failed to seed facilities:", error);
+  process.exitCode = 1;
+});
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\types\express.d.ts =====
+export type UserRole = "user" | "admin";
+
+export type AuthUser = {
+  id: string;
+  email: string;
+  name?: string;
+  role: UserRole;
+};
+
+declare global {
+  namespace Express {
+    interface Request {
+      user?: AuthUser;
+    }
+  }
+}
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\types\models.ts =====
+import type { ObjectId } from "mongodb";
+
+export type BookingStatus = "pending" | "confirmed" | "cancelled";
+
+export type FacilityDocument = {
+  name: string;
+  facility_type: string;
+  image: string;
+  images?: string[];
+  amenities?: string[];
+  location: string;
+  price_per_hour: number;
+  capacity: number;
+  available_slots: string[];
+  description: string;
+  owner_email: string;
+  booking_count: number;
+  created_at: Date;
+  updated_at?: Date;
+};
+
+export type BookingDocument = {
+  facility_id: ObjectId;
+  facility_name: string;
+  user_email: string;
+  booking_date: string;
+  time_slot: string;
+  hours: number;
+  total_price: number;
+  status: BookingStatus;
+  created_at: Date;
+};
+
