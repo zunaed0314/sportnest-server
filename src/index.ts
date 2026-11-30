@@ -42,11 +42,10 @@ app.use(
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow server-to-server calls (SSLCommerz IPN/callbacks, curl, Next.js SSR)
       if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ""))) {
         return callback(null, true);
       }
-      return callback(new Error(`CORS blocked origin: ${origin}`));
+      return callback(null, false);
     },
     credentials: true,
   }),

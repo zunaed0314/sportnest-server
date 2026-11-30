@@ -86,11 +86,16 @@ async function buildDashboardStats(
 
     bookingsCollection
       .aggregate([
-        { $match: windowMatch },
+        {
+          $match: {
+            ...windowMatch,
+            status: { $nin: ["cancelled", "expired"] },
+          },
+        },
         {
           $group: {
             _id: {
-              $dateToString: { format: "\%Y-\%m-\%d", date: "$created_at" },
+              $dateToString: { format: "%Y-%m-%d", date: "$created_at" },
             },
             bookings: { $sum: 1 },
             revenue: {
@@ -422,7 +427,7 @@ export const getCustomerStats = async (
           {
             $group: {
               _id: {
-                $dateToString: { format: "\%Y-\%m", date: "$created_at" },
+                $dateToString: { format: "%Y-%m", date: "$created_at" },
               },
               count: { $sum: 1 },
               spent: {

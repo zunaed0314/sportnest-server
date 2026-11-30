@@ -1,37 +1,73 @@
 import type { NextFunction, Request, Response } from "express";
 import { ObjectId } from "mongodb";
-import SSLCommerzPayment from "sslcommerz-lts";
 import { bookingsCollection, facilitiesCollection } from "../config/db";
 import { env } from "../config/env";
 import { releaseExpiredHolds } from "../utils/booking-holds";
 
-const getStringParam = (value: string | string[] | undefined): string =>
-  typeof value === "string" ? value : "";
+type SSLCommerzInitResponse = {
+  status?: string;
+  GatewayPageURL?: string;
+  failedreason?: string;
+};
 
-const getSslClient = (): SSLCommerzPayment => {
-  const storeId = process.env.SSLCZ_STORE_ID;
-  const storePasswd = process.env.SSLCZ_STORE_PASSWD;
-  const isLive = process.env.SSLCZ_IS_LIVE === "true";
+type SSLCommerzValidateResponse = {
+  status?: string;
+  tran_id?: string;
+  val_id?: string;
+  amount?: string;
+  store_amount?: string;
+  bank_tran_id?: string;
+  card_type?: string;
+  currency_type?: string;
+};
+
+type SSLCommerzInstance = {
+  init(data: Record<string, unknown>): Promise<SSLCommerzInitResponse>;
+  validate(data: { val_id: string }): Promise<SSLCommerzValidateResponse>;
+};
+
+type SSLCommerzConstructor = new (
+  store_id: string,
+  store_passwd: string,
+  live?: boolean,
+) => SSLCommerzInstance;
+
+// Typed CJS load avoids TS7016 on Vercel when external .d.ts files are skipped
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const sslcommerzModule = require("sslcommerz-lts") as
+  | SSLCommerzConstructor
+  | { default: SSLCommerzConstructor };
+
+const SSLCommerzPayment: SSLCommerzConstructor =
+  typeof sslcommerzModule === "function"
+    ? sslcommerzModule
+    : sslcommerzModule.default;
+
+const getStringParam = (value: string | string[] | undefined): string =>
+  typeof value === "string" ? value.trim() : "";
+
+const getSslClient = (): SSLCommerzInstance => {
+  const storeId = process.env.SSLCZ_STORE_ID?.trim();
+  const storePasswd = process.env.SSLCZ_STORE_PASSWD?.trim();
+  const isLive = process.env.SSLCZ_IS_LIVE?.trim() === "true";
 
   if (!storeId || !storePasswd) {
-    throw new Error("Missing SSLCZ_STORE_ID or SSLCZ_STORE_PASSWD");
+    throw new Error("Missing SSLCZ_STORE_ID or SSLCZ_STORE_PASSWD.");
   }
 
   return new SSLCommerzPayment(storeId, storePasswd, isLive);
 };
 
 const getServerUrl = (): string =>
-  (process.env.SERVER_URL || `http://localhost:${env.PORT}`).replace(
+  (process.env.SERVER_URL?.trim() || `http://localhost:${env.PORT}`).replace(
     /\/+$/,
     "",
   );
 
-// Shared server-side verification used by both /success and /ipn
 async function verifyAndConfirmTransaction(tranId: string, valId: string) {
   const booking = await bookingsCollection.findOne({ tran_id: tranId });
   if (!booking) return { ok: false, reason: "booking_not_found" };
 
-  // Already confirmed (idempotent when IPN and Success both fire)
   if (
     booking.payment_status === "advance_paid" ||
     booking.payment_status === "paid"
@@ -89,7 +125,6 @@ async function verifyAndConfirmTransaction(tranId: string, valId: string) {
   return { ok: true, booking };
 }
 
-// POST /payments/init — Start SSLCommerz checkout for a held booking
 export const initPayment = async (
   req: Request,
   res: Response,
@@ -104,7 +139,7 @@ export const initPayment = async (
       return;
     }
 
-    const { booking_id, cus_phone } = req.body as {
+    const { booking_id, cus_phone } = (req.body ?? {}) as {
       booking_id?: string;
       cus_phone?: string;
     };
@@ -144,7 +179,6 @@ export const initPayment = async (
       return;
     }
 
-    // SSLCommerz enforces max 30 chars on tran_id
     const tranId = `SN_${Date.now()}_${Math.random()
       .toString(36)
       .slice(2, 8)
@@ -175,7 +209,7 @@ export const initPayment = async (
       cus_add1: "Dhaka",
       cus_city: "Dhaka",
       cus_country: "Bangladesh",
-      cus_phone: cus_phone || "01700000000",
+      cus_phone: cus_phone?.trim() || "01700000000",
     };
 
     const sslcz = getSslClient();
@@ -201,13 +235,12 @@ export const initPayment = async (
   }
 };
 
-// POST /payments/success/:tranId
 export const paymentSuccess = async (
   req: Request,
   res: Response,
 ): Promise<void> => {
   const tranId = getStringParam(req.params.tranId);
-  const valId = String(req.body?.val_id || "");
+  const valId = String(req.body?.val_id || "").trim();
 
   try {
     if (!tranId || !valId) {
@@ -227,7 +260,6 @@ export const paymentSuccess = async (
       return;
     }
 
-    // 303 switches SSLCommerz's POST into a GET for Next.js App Router
     res.redirect(
       303,
       `${env.CLIENT_URL}/payment/success?tranId=${encodeURIComponent(tranId)}`,
@@ -241,16 +273,26 @@ export const paymentSuccess = async (
   }
 };
 
-// POST /payments/ipn
 export const paymentIpn = async (
   req: Request,
   res: Response,
 ): Promise<void> => {
   try {
-    const { tran_id, val_id, status } = req.body || {};
-    if (status === "VALID" && tran_id && val_id) {
-      await verifyAndConfirmTransaction(String(tran_id), String(val_id));
+    const { tran_id, val_id, status } = (req.body ?? {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (
+      (status === "VALID" || status === "VALIDATED") &&
+      typeof tran_id === "string" &&
+      typeof val_id === "string" &&
+      tran_id.trim() &&
+      val_id.trim()
+    ) {
+      await verifyAndConfirmTransaction(tran_id.trim(), val_id.trim());
     }
+
     res.status(200).json({ received: true });
   } catch (error) {
     console.error("SSLCommerz IPN error:", error);
@@ -258,7 +300,6 @@ export const paymentIpn = async (
   }
 };
 
-// POST /payments/fail/:tranId
 export const paymentFail = async (
   req: Request,
   res: Response,
@@ -289,7 +330,6 @@ export const paymentFail = async (
   );
 };
 
-// POST /payments/cancel/:tranId
 export const paymentCancel = async (
   req: Request,
   res: Response,
