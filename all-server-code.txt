@@ -217,553 +217,400 @@ export const getCurrentUser = (req: Request, res: Response): void => {
 };
 
 ===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\booking.controller.ts =====
-import type { NextFunction, Request, Response } from "express";
-import { MongoServerError, ObjectId, type Filter } from "mongodb";
-import { bookingsCollection, facilitiesCollection } from "../config/db";
-import type { BookingDocument } from "../types/models";
-import { parseTimeSlot } from "../schemas/facility.schema";
+import type { Request, Response } from "express";
+import { ObjectId } from "mongodb";
+import { z } from "zod";
+import { getDb } from "../config/db";
 import {
-  bookedSlotsQuerySchema,
-  bookingQuerySchema,
-  createBookingSchema,
-  updateBookingStatusSchema,
-} from "../schemas/booking.schema";
+  calculateAdvanceAmount,
+  HOLD_MINUTES,
+  releaseExpiredHolds,
+} from "../utils/booking-holds";
 
-const parseObjectId = (
-  rawId: string | string[] | undefined,
-): ObjectId | null => {
-  if (
-    typeof rawId !== "string" ||
-    !/^[a-fA-F0-9]{24}$/.test(rawId) ||
-    !ObjectId.isValid(rawId)
-  ) {
-    return null;
-  }
-
-  return new ObjectId(rawId);
+type AuthRequest = Request & {
+  user?: {
+    email: string;
+    name?: string;
+    role: "admin" | "owner" | "user";
+  };
 };
 
-// POST /bookings â€” Protected booking creation with server-side pricing & double-booking protection
-export const createBooking = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
+const ACTIVE_SLOT_STATUSES = [
+  "pending_payment",
+  "pending",
+  "confirmed",
+] as const;
+
+const createBookingSchema = z.object({
+  facility_id: z.string().min(1, "facility_id is required"),
+  booking_date: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "booking_date must be YYYY-MM-DD"),
+  time_slot: z.string().min(3, "time_slot is required"),
+});
+
+const updateStatusSchema = z.object({
+  status: z.enum(["confirmed", "cancelled"]),
+});
+
+function parseTimeToMinutes(raw: string): number | null {
+  const cleaned = raw.trim().toUpperCase();
+  const match = cleaned.match(/^(\d{1,2}):(\d{2})(?:\s*(AM|PM))?$/);
+  if (!match) return null;
+
+  let hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  const meridiem = match[3];
+
+  if (meridiem === "PM" && hours < 12) hours += 12;
+  if (meridiem === "AM" && hours === 12) hours = 0;
+
+  return hours * 60 + minutes;
+}
+
+function getSlotDurationHours(timeSlot: string): number {
+  const parts = timeSlot.split("-").map((s) => s.trim());
+  if (parts.length !== 2) return 1;
+
+  const start = parseTimeToMinutes(parts[0]);
+  const end = parseTimeToMinutes(parts[1]);
+  if (start === null || end === null) return 1;
+
+  const diffMinutes = end > start ? end - start : 24 * 60 - start + end;
+  const hours = diffMinutes / 60;
+  return hours > 0 && hours <= 12 ? hours : 1;
+}
+
+function facilityIdFilter(facilityId: string) {
+  return ObjectId.isValid(facilityId)
+    ? { $in: [facilityId, new ObjectId(facilityId)] }
+    : facilityId;
+}
+
+export async function createBooking(req: AuthRequest, res: Response) {
   try {
-    if (!req.user) {
-      res.status(401).json({
-        success: false,
-        message: "Authentication required.",
-      });
-      return;
+    const user = req.user;
+    if (!user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
     }
 
     const parsed = createBookingSchema.safeParse(req.body);
-
     if (!parsed.success) {
-      res.status(400).json({
+      return res.status(400).json({
         success: false,
-        message: "Validation failed.",
+        message: "Invalid booking data",
         errors: parsed.error.issues,
       });
-      return;
     }
 
     const { facility_id, booking_date, time_slot } = parsed.data;
-    const facilityObjectId = parseObjectId(facility_id);
-
-    if (!facilityObjectId) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid facility ID format.",
-      });
-      return;
+    if (!ObjectId.isValid(facility_id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid facility_id" });
     }
 
-    const facility = await facilitiesCollection.findOne({
-      _id: facilityObjectId,
-    });
+    const db = await getDb();
+    const facilities = db.collection("facilities");
+    const bookings = db.collection("bookings");
 
+    await releaseExpiredHolds(bookings);
+
+    const facility = await facilities.findOne({
+      _id: new ObjectId(facility_id),
+    });
     if (!facility) {
-      res.status(404).json({
-        success: false,
-        message: "Facility not found.",
-      });
-      return;
+      return res
+        .status(404)
+        .json({ success: false, message: "Facility not found" });
     }
 
-    if (facility.owner_email === req.user.email) {
-      res.status(400).json({
-        success: false,
-        message: "You cannot book your own facility.",
-      });
-      return;
-    }
-
-    if (!facility.available_slots.includes(time_slot)) {
-      res.status(400).json({
-        success: false,
-        message: "Selected time slot is not available for this facility.",
-      });
-      return;
-    }
-
-    const existingBooking = await bookingsCollection.findOne({
-      facility_id: facilityObjectId,
+    const existing = await bookings.findOne({
+      facility_id: facilityIdFilter(facility_id),
       booking_date,
       time_slot,
-      status: { $in: ["pending", "confirmed"] },
+      status: { $in: [...ACTIVE_SLOT_STATUSES] },
     });
 
-    if (existingBooking) {
-      res.status(409).json({
+    if (existing) {
+      return res.status(409).json({
         success: false,
-        message: "This time slot is already booked for the selected date.",
+        message: "This time slot is already reserved or held for payment.",
       });
-      return;
     }
 
-    const parsedSlot = parseTimeSlot(time_slot);
-
-    if (!parsedSlot) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid time slot format.",
-      });
-      return;
-    }
-
-    const hours = Number(
-      ((parsedSlot.endMinutes - parsedSlot.startMinutes) / 60).toFixed(2),
+    const hourlyRate = Number(
+      facility.price_per_hour ?? facility.hourly_rate ?? facility.price ?? 0,
     );
-    const totalPrice = Number((hours * facility.price_per_hour).toFixed(2));
+    const durationHours = getSlotDurationHours(time_slot);
+    const total_price = Math.max(10, Math.round(hourlyRate * durationHours));
+    const advance_amount = calculateAdvanceAmount(total_price);
 
-    const newBooking: BookingDocument = {
-      facility_id: facilityObjectId,
-      facility_name: facility.name,
-      user_email: req.user.email,
+    const now = new Date();
+    const newBooking = {
+      facility_id: facility._id.toString(),
+      facility_name: facility.name || facility.title || "Sports Venue",
+      facility_type: facility.facility_type || facility.sport || "Other",
+      facility_location: facility.location || facility.address || "",
+      facility_image:
+        facility.cover_image ||
+        (Array.isArray(facility.images) ? facility.images[0] : "") ||
+        "",
+      owner_email: facility.owner_email || facility.created_by || "",
+      user_email: user.email,
+      user_name: user.name || user.email.split("@")[0],
       booking_date,
       time_slot,
-      hours,
-      total_price: totalPrice,
-      status: "pending",
-      created_at: new Date(),
+      total_price,
+      advance_amount,
+      paid_amount: 0,
+      due_amount: total_price,
+      status: "pending_payment",
+      payment_status: "unpaid",
+      hold_expires_at: new Date(now.getTime() + HOLD_MINUTES * 60 * 1000),
+      created_at: now,
+      updated_at: now,
     };
 
-    const result = await bookingsCollection.insertOne(newBooking);
+    const result = await bookings.insertOne(newBooking);
 
-    await facilitiesCollection.updateOne(
-      { _id: facilityObjectId },
-      { $inc: { booking_count: 1 } },
-    );
-
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
-      message: "Booking created successfully.",
       data: {
         _id: result.insertedId,
         ...newBooking,
       },
     });
   } catch (error: unknown) {
-    // Catches race-condition collisions enforced by the unique_active_booking_slot index
-    if (error instanceof MongoServerError && error.code === 11000) {
-      res.status(409).json({
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: number }).code === 11000
+    ) {
+      return res.status(409).json({
         success: false,
-        message: "This time slot is already booked for the selected date.",
+        message: "This time slot was just booked by another player.",
       });
-      return;
     }
 
-    next(error);
+    console.error("createBooking error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to create booking" });
   }
-};
+}
 
-// GET /bookings/my-bookings â€” Protected list of bookings made by the logged-in user
-export const getMyBookings = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
+export async function getBookedSlots(req: Request, res: Response) {
   try {
-    if (!req.user) {
-      res.status(401).json({
+    const { facilityId } = req.params;
+    const bookingDate = String(req.query.booking_date || "");
+
+    if (!facilityId || !/^\d{4}-\d{2}-\d{2}$/.test(bookingDate)) {
+      return res.status(400).json({
         success: false,
-        message: "Authentication required.",
+        message: "Valid facilityId and booking_date (YYYY-MM-DD) are required",
       });
-      return;
     }
 
-    const parsed = bookingQuerySchema.safeParse(req.query);
+    const db = await getDb();
+    const bookings = db.collection("bookings");
 
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid query parameters.",
-        errors: parsed.error.issues,
-      });
-      return;
-    }
+    await releaseExpiredHolds(bookings);
 
-    const { status, page, limit } = parsed.data;
-    const filter: Filter<BookingDocument> = {
-      user_email: req.user.email,
-    };
-
-    if (status) {
-      filter.status = status;
-    }
-
-    const skip = (page - 1) * limit;
-
-    const [bookings, total] = await Promise.all([
-      bookingsCollection
-        .find(filter)
-        .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-      bookingsCollection.countDocuments(filter),
-    ]);
-
-    res.status(200).json({
-      success: true,
-      data: bookings,
-      pagination: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-    });
-  } catch (error: unknown) {
-    next(error);
-  }
-};
-
-// GET /bookings/owner-bookings â€” Protected list of bookings across facilities owned by the user
-export const getOwnerBookings = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    if (!req.user) {
-      res.status(401).json({
-        success: false,
-        message: "Authentication required.",
-      });
-      return;
-    }
-
-    const parsed = bookingQuerySchema.safeParse(req.query);
-
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid query parameters.",
-        errors: parsed.error.issues,
-      });
-      return;
-    }
-
-    const { status, page, limit } = parsed.data;
-
-    const ownedFacilities = await facilitiesCollection
-      .find<{
-        _id: ObjectId;
-      }>({ owner_email: req.user.email }, { projection: { _id: 1 } })
-      .toArray();
-
-    if (ownedFacilities.length === 0) {
-      res.status(200).json({
-        success: true,
-        data: [],
-        pagination: {
-          total: 0,
-          page,
-          limit,
-          totalPages: 0,
-        },
-      });
-      return;
-    }
-
-    const facilityIds = ownedFacilities.map((facility) => facility._id);
-    const filter: Filter<BookingDocument> = {
-      facility_id: { $in: facilityIds },
-    };
-
-    if (status) {
-      filter.status = status;
-    }
-
-    const skip = (page - 1) * limit;
-
-    const [bookings, total] = await Promise.all([
-      bookingsCollection
-        .find(filter)
-        .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-      bookingsCollection.countDocuments(filter),
-    ]);
-
-    res.status(200).json({
-      success: true,
-      data: bookings,
-      pagination: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-    });
-  } catch (error: unknown) {
-    next(error);
-  }
-};
-
-// GET /bookings/admin/all â€” Admin-only paginated list of all platform bookings
-export const getAllBookings = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    if (!req.user) {
-      res.status(401).json({
-        success: false,
-        message: "Authentication required.",
-      });
-      return;
-    }
-
-    if (req.user.role !== "admin") {
-      res.status(403).json({
-        success: false,
-        message: "Admin privileges required.",
-      });
-      return;
-    }
-
-    const parsed = bookingQuerySchema.safeParse(req.query);
-
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid query parameters.",
-        errors: parsed.error.issues,
-      });
-      return;
-    }
-
-    const { status, page, limit } = parsed.data;
-    const filter: Filter<BookingDocument> = {};
-
-    if (status) {
-      filter.status = status;
-    }
-
-    const skip = (page - 1) * limit;
-
-    const [bookings, total] = await Promise.all([
-      bookingsCollection
-        .find(filter)
-        .sort({ created_at: -1 })
-        .skip(skip)
-        .limit(limit)
-        .toArray(),
-      bookingsCollection.countDocuments(filter),
-    ]);
-
-    res.status(200).json({
-      success: true,
-      data: bookings,
-      pagination: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
-    });
-  } catch (error: unknown) {
-    next(error);
-  }
-};
-
-// GET /bookings/booked-slots/:facilityId?booking_date=YYYY-MM-DD â€” Public active slots lookup
-export const getBookedSlots = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    const facilityObjectId = parseObjectId(req.params.facilityId);
-
-    if (!facilityObjectId) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid facility ID format.",
-      });
-      return;
-    }
-
-    const parsed = bookedSlotsQuerySchema.safeParse(req.query);
-
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid query parameters.",
-        errors: parsed.error.issues,
-      });
-      return;
-    }
-
-    const bookedDocs = await bookingsCollection
-      .find<Pick<BookingDocument, "time_slot">>(
+    const activeBookings = await bookings
+      .find(
         {
-          facility_id: facilityObjectId,
-          booking_date: parsed.data.booking_date,
-          status: { $in: ["pending", "confirmed"] },
+          facility_id: facilityIdFilter(facilityId),
+          booking_date: bookingDate,
+          status: { $in: [...ACTIVE_SLOT_STATUSES] },
         },
         { projection: { time_slot: 1, _id: 0 } },
       )
       .toArray();
 
-    const bookedSlots = bookedDocs.map((doc) => doc.time_slot);
-
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
-      data: bookedSlots,
+      data: activeBookings.map((b) => String(b.time_slot)),
     });
-  } catch (error: unknown) {
-    next(error);
+  } catch (error) {
+    console.error("getBookedSlots error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch booked slots" });
   }
-};
+}
 
-// PATCH /bookings/:id/status â€” Protected status transition (owner/admin confirms; booker/owner/admin cancels)
-export const updateBookingStatus = async (
+async function listBookingsPaginated(
+  filter: Record<string, unknown>,
   req: Request,
   res: Response,
-  next: NextFunction,
-): Promise<void> => {
+) {
+  const db = await getDb();
+  const bookings = db.collection("bookings");
+
+  await releaseExpiredHolds(bookings);
+
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 10));
+  const status = req.query.status ? String(req.query.status) : undefined;
+
+  const query: Record<string, unknown> = { ...filter };
+  if (status && status !== "all") {
+    query.status = status;
+  }
+
+  const [data, total] = await Promise.all([
+    bookings
+      .find(query)
+      .sort({ created_at: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .toArray(),
+    bookings.countDocuments(query),
+  ]);
+
+  return res.status(200).json({
+    success: true,
+    data,
+    pagination: {
+      page,
+      limit,
+      total,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    },
+  });
+}
+
+export async function getMyBookings(req: AuthRequest, res: Response) {
   try {
-    if (!req.user) {
-      res.status(401).json({
-        success: false,
-        message: "Authentication required.",
-      });
-      return;
+    if (!req.user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+    return await listBookingsPaginated(
+      { user_email: req.user.email },
+      req,
+      res,
+    );
+  } catch (error) {
+    console.error("getMyBookings error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch your bookings" });
+  }
+}
+
+export async function getOwnerBookings(req: AuthRequest, res: Response) {
+  try {
+    if (!req.user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+    return await listBookingsPaginated(
+      { owner_email: req.user.email },
+      req,
+      res,
+    );
+  } catch (error) {
+    console.error("getOwnerBookings error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch owner bookings" });
+  }
+}
+
+export async function getAllBookingsAdmin(req: AuthRequest, res: Response) {
+  try {
+    return await listBookingsPaginated({}, req, res);
+  } catch (error) {
+    console.error("getAllBookingsAdmin error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to fetch bookings" });
+  }
+}
+
+export async function updateBookingStatus(req: AuthRequest, res: Response) {
+  try {
+    const user = req.user;
+    if (!user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
     }
 
-    const bookingObjectId = parseObjectId(req.params.id);
-
-    if (!bookingObjectId) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid booking ID format.",
-      });
-      return;
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid booking ID" });
     }
 
-    const parsed = updateBookingStatusSchema.safeParse(req.body);
-
+    const parsed = updateStatusSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({
+      return res.status(400).json({
         success: false,
-        message: "Validation failed.",
-        errors: parsed.error.issues,
+        message: "Status must be confirmed or cancelled",
       });
-      return;
     }
 
-    const { status } = parsed.data;
+    const nextStatus = parsed.data.status;
+    const db = await getDb();
+    const bookings = db.collection("bookings");
 
-    const booking = await bookingsCollection.findOne({ _id: bookingObjectId });
+    await releaseExpiredHolds(bookings);
 
+    const booking = await bookings.findOne({ _id: new ObjectId(id) });
     if (!booking) {
-      res.status(404).json({
-        success: false,
-        message: "Booking not found.",
-      });
-      return;
+      return res
+        .status(404)
+        .json({ success: false, message: "Booking not found" });
     }
 
-    const facility = await facilitiesCollection.findOne({
-      _id: booking.facility_id,
-    });
+    const isAdmin = user.role === "admin";
+    const isOwner = booking.owner_email === user.email;
+    const isCustomer = booking.user_email === user.email;
 
-    const isBooker = booking.user_email === req.user.email;
-    const isOwner =
-      facility !== null && facility.owner_email === req.user.email;
-    const isAdmin = req.user.role === "admin";
-
-    if (status === "confirmed" && !isOwner && !isAdmin) {
-      res.status(403).json({
+    if (nextStatus === "confirmed" && !isAdmin && !isOwner) {
+      return res.status(403).json({
         success: false,
-        message: "Only the facility owner or an admin can confirm a booking.",
+        message: "Only admins or venue owners can confirm bookings",
       });
-      return;
     }
 
-    if (status === "cancelled" && !isBooker && !isOwner && !isAdmin) {
-      res.status(403).json({
+    if (nextStatus === "cancelled" && !isAdmin && !isOwner && !isCustomer) {
+      return res.status(403).json({
         success: false,
-        message: "You are not authorized to cancel this booking.",
+        message: "You are not allowed to modify this booking",
       });
-      return;
     }
 
-    if (booking.status === "cancelled") {
-      res.status(400).json({
-        success: false,
-        message: "Cancelled bookings cannot be modified.",
-      });
-      return;
+    const updateSet: Record<string, unknown> = {
+      status: nextStatus,
+      updated_at: new Date(),
+    };
+
+    if (nextStatus === "cancelled" && booking.payment_status === "unpaid") {
+      updateSet.payment_status = "cancelled";
     }
 
-    if (booking.status === status) {
-      res.status(400).json({
-        success: false,
-        message: `Booking is already ${status}.`,
-      });
-      return;
-    }
-
-    // Optimistic concurrency guard: only succeeds if status hasn't changed mid-request
-    const updated = await bookingsCollection.findOneAndUpdate(
-      { _id: bookingObjectId, status: booking.status },
-      { $set: { status } },
+    const updated = await bookings.findOneAndUpdate(
+      { _id: booking._id },
+      {
+        $set: updateSet,
+        $unset: { hold_expires_at: "" },
+      },
       { returnDocument: "after" },
     );
 
-    if (!updated) {
-      res.status(409).json({
-        success: false,
-        message:
-          "Booking status was already modified. Please refresh and try again.",
-      });
-      return;
-    }
-
-    if (status === "cancelled") {
-      await facilitiesCollection.updateOne(
-        { _id: booking.facility_id, booking_count: { $gt: 0 } },
-        { $inc: { booking_count: -1 } },
-      );
-    }
-
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
-      message: `Booking ${status} successfully.`,
       data: updated,
     });
-  } catch (error: unknown) {
-    next(error);
+  } catch (error) {
+    console.error("updateBookingStatus error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to update booking status" });
   }
-};
+}
 
 ===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\facility.controller.ts =====
 import type { NextFunction, Request, Response } from "express";
@@ -777,11 +624,9 @@ import {
   type FacilityQueryInput,
 } from "../schemas/facility.schema";
 
-// Prevents special characters (e.g., "(", "+", "?") in user search input from breaking $regex
 const escapeRegex = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// Strictly validates a 24-character hex MongoDB ObjectId
 const parseObjectId = (
   rawId: string | string[] | undefined,
 ): ObjectId | null => {
@@ -796,7 +641,6 @@ const parseObjectId = (
   return new ObjectId(rawId);
 };
 
-// Exhaustive map: TS forces every sort option in facilityQuerySchema to exist here
 const SORT_MAP: Record<FacilityQueryInput["sort"], Sort> = {
   newest: { created_at: -1 },
   price_asc: { price_per_hour: 1 },
@@ -804,7 +648,7 @@ const SORT_MAP: Record<FacilityQueryInput["sort"], Sort> = {
   popular: { booking_count: -1, created_at: -1 },
 };
 
-// GET /facilities â€” Public browse with $regex search,$in types, price range, sort & pagination
+// GET /facilities â€” Public browse with $regex search, $in types, price range, sort & pagination
 export const getFacilities = async (
   req: Request,
   res: Response,
@@ -875,7 +719,7 @@ export const getFacilities = async (
   }
 };
 
-// GET /facilities/my-facilities â€” Protected list owned by the logged-in user
+// GET /facilities/my-facilities â€” Protected admin list owned by the logged-in user
 export const getMyFacilities = async (
   req: Request,
   res: Response,
@@ -940,7 +784,7 @@ export const getFacilityById = async (
   }
 };
 
-// POST /facilities â€” Protected facility creation
+// POST /facilities â€” Admin-only facility creation
 export const createFacility = async (
   req: Request,
   res: Response,
@@ -1000,7 +844,7 @@ export const createFacility = async (
   }
 };
 
-// PATCH /facilities/:id â€” Protected owner-or-admin partial update
+// PATCH /facilities/:id â€” Admin-only partial update
 export const updateFacility = async (
   req: Request,
   res: Response,
@@ -1056,18 +900,26 @@ export const updateFacility = async (
       return;
     }
 
+    const updateData: Partial<FacilityDocument> = {
+      ...parsed.data,
+      updated_at: new Date(),
+    };
+
+    if (parsed.data.image !== undefined || parsed.data.images !== undefined) {
+      const nextCover = parsed.data.image ?? existing.image;
+      const nextGallery = parsed.data.images ?? existing.images ?? [];
+      updateData.images = Array.from(
+        new Set([nextCover, ...nextGallery]),
+      ).slice(0, 6);
+    }
+
     const updateFilter = isAdmin
       ? { _id: objectId }
       : { _id: objectId, owner_email: req.user.email };
 
     const updated = await facilitiesCollection.findOneAndUpdate(
       updateFilter,
-      {
-        $set: {
-          ...parsed.data,
-          updated_at: new Date(),
-        },
-      },
+      { $set: updateData },
       { returnDocument: "after" },
     );
 
@@ -1089,7 +941,7 @@ export const updateFacility = async (
   }
 };
 
-// DELETE /facilities/:id â€” Protected owner-or-admin deletion
+// DELETE /facilities/:id â€” Admin-only deletion
 export const deleteFacility = async (
   req: Request,
   res: Response,
@@ -1157,443 +1009,698 @@ export const deleteFacility = async (
   }
 };
 
-===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\stats.controller.ts =====
-import type { NextFunction, Request, Response } from "express";
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\payment.controller.ts =====
+import type { Request, Response } from "express";
 import { ObjectId } from "mongodb";
-import { bookingsCollection, facilitiesCollection } from "../config/db";
-import { statsQuerySchema } from "../schemas/stats.schema";
-import type { BookingDocument, FacilityDocument } from "../types/models";
+import SSLCommerzPayment from "sslcommerz-lts";
+import { getDb } from "../config/db";
+import { releaseExpiredHolds } from "../utils/booking-holds";
 
-const getWindowStart = (days: number): Date => {
-  const d = new Date();
-  d.setUTCDate(d.getUTCDate() - days);
-  d.setUTCHours(0, 0, 0, 0);
-  return d;
-};
+const getSslClient = () => {
+  const storeId = process.env.SSLCZ_STORE_ID;
+  const storePasswd = process.env.SSLCZ_STORE_PASSWD;
+  const isLive = process.env.SSLCZ_IS_LIVE === "true";
 
-const isoDay = (date: Date): string => date.toISOString().slice(0, 10);
-
-// GET /stats/admin â€” platform-wide KPIs, trend, sport split, top venues
-export const getAdminStats = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    if (!req.user || req.user.role !== "admin") {
-      res
-        .status(403)
-        .json({ success: false, message: "Admin privileges required." });
-      return;
-    }
-
-    const parsed = statsQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid query.",
-        errors: parsed.error.issues,
-      });
-      return;
-    }
-
-    const windowDays = parsed.data.window ?? 30;
-    const windowStart = getWindowStart(windowDays);
-
-    // KPI cards
-    const [
-      totalRevenueAgg,
-      pendingAgg,
-      confirmedAgg,
-      activeVenues,
-      totalBookingsAgg,
-    ] = await Promise.all([
-      bookingsCollection
-        .aggregate<{
-          total: number;
-        }>([
-          {
-            $match: {
-              status: { $in: ["confirmed", "pending"] },
-              created_at: { $gte: windowStart },
-            },
-          },
-          { $group: { _id: null, total: { $sum: "$total_price" } } },
-        ])
-        .toArray(),
-      bookingsCollection.countDocuments({ status: "pending" }),
-      bookingsCollection.countDocuments({
-        status: "confirmed",
-        created_at: { $gte: windowStart },
-      }),
-      facilitiesCollection.countDocuments({}),
-      bookingsCollection.countDocuments({ created_at: { $gte: windowStart } }),
-    ]);
-
-    // Daily trend over the window
-    const trendAgg = await bookingsCollection
-      .aggregate<{
-        _id: string;
-        bookings: number;
-        revenue: number;
-      }>([
-        { $match: { created_at: { $gte: windowStart } } },
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: "%Y-%m-%d",
-                date: "$created_at",
-                timezone: "UTC",
-              },
-            },
-            bookings: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $in: ["$status", ["confirmed", "pending"]] },
-                  "$total_price",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { _id: 1 } },
-      ])
-      .toArray();
-
-    // Fill missing days so the chart has a continuous x-axis
-    const trendMap = new Map(trendAgg.map((r) => [r._id, r]));
-    const trend: Array<{ date: string; bookings: number; revenue: number }> =
-      [];
-    for (let i = windowDays - 1; i >= 0; i--) {
-      const d = new Date();
-      d.setUTCDate(d.getUTCDate() - i);
-      const key = isoDay(d);
-      const row = trendMap.get(key);
-      trend.push({
-        date: key,
-        bookings: row?.bookings ?? 0,
-        revenue: row?.revenue ?? 0,
-      });
-    }
-
-    // Bookings by sport type â€” join facilities via $lookup
-    const sportAgg = await bookingsCollection
-      .aggregate<{ _id: string; count: number; revenue: number }>([
-        { $match: { created_at: { $gte: windowStart } } },
-        {
-          $lookup: {
-            from: "facilities",
-            localField: "facility_id",
-            foreignField: "_id",
-            as: "facility",
-          },
-        },
-        { $unwind: "$facility" },
-        {
-          $group: {
-            _id: "$facility.facility_type",
-            count: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $in: ["$status", ["confirmed", "pending"]] },
-                  "$total_price",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { count: -1 } },
-      ])
-      .toArray();
-
-    // Top 5 venues by bookings in window
-    const topVenuesAgg = await bookingsCollection
-      .aggregate<{
-        _id: ObjectId;
-        name: string;
-        bookings: number;
-        revenue: number;
-      }>([
-        { $match: { created_at: { $gte: windowStart } } },
-        {
-          $group: {
-            _id: "$facility_id",
-            name: { $first: "$facility_name" },
-            bookings: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $in: ["$status", ["confirmed", "pending"]] },
-                  "$total_price",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { bookings: -1 } },
-        { $limit: 5 },
-      ])
-      .toArray();
-
-    res.status(200).json({
-      success: true,
-      data: {
-        window: windowDays,
-        kpis: {
-          totalRevenue: totalRevenueAgg[0]?.total ?? 0,
-          pendingApprovals: pendingAgg,
-          confirmedBookings: confirmedAgg,
-          activeVenues,
-          totalBookings: totalBookingsAgg,
-        },
-        trend,
-        bySport: sportAgg.map((r) => ({
-          sport: r._id,
-          count: r.count,
-          revenue: r.revenue,
-        })),
-        topVenues: topVenuesAgg.map((r) => ({
-          facility_id: r._id.toString(),
-          name: r.name,
-          bookings: r.bookings,
-          revenue: r.revenue,
-        })),
-      },
-    });
-  } catch (err) {
-    next(err);
+  if (!storeId || !storePasswd) {
+    throw new Error("Missing SSLCZ_STORE_ID or SSLCZ_STORE_PASSWD");
   }
+
+  return new SSLCommerzPayment(storeId, storePasswd, isLive);
 };
 
-// GET /stats/owner â€” the logged-in user's owned-facility performance
-export const getOwnerStats = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    if (!req.user) {
-      res
-        .status(401)
-        .json({ success: false, message: "Authentication required." });
-      return;
-    }
+const getServerUrl = () =>
+  (process.env.SERVER_URL || "http://localhost:5006").replace(/\/+$/, "");
 
-    const parsed = statsQuerySchema.safeParse(req.query);
-    if (!parsed.success) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid query.",
-        errors: parsed.error.issues,
-      });
-      return;
-    }
+const getClientUrl = () =>
+  (process.env.CLIENT_URL || "http://localhost:3000").replace(/\/+$/, "");
 
-    const windowDays = parsed.data.window ?? 30;
-    const windowStart = getWindowStart(windowDays);
+// Shared server-side verification used by both /success and /ipn
+async function verifyAndConfirmTransaction(tranId: string, valId: string) {
+  const db = await getDb();
+  const bookings = db.collection("bookings");
 
-    const ownedIds = await facilitiesCollection
-      .find<{
-        _id: ObjectId;
-      }>({ owner_email: req.user.email }, { projection: { _id: 1 } })
-      .toArray();
+  const booking = await bookings.findOne({ tran_id: tranId });
+  if (!booking) return { ok: false, reason: "booking_not_found" };
 
-    if (ownedIds.length === 0) {
-      res.status(200).json({
-        success: true,
-        data: {
-          window: windowDays,
-          kpis: {
-            totalRevenue: 0,
-            confirmedBookings: 0,
-            pendingBookings: 0,
-            totalFacilities: 0,
-          },
-          topFacilities: [],
-        },
-      });
-      return;
-    }
+  // Already confirmed (idempotent if IPN and Success fire back-to-back)
+  if (
+    booking.payment_status === "advance_paid" ||
+    booking.payment_status === "paid"
+  ) {
+    return { ok: true, booking };
+  }
 
-    const ids = ownedIds.map((f) => f._id);
+  const sslcz = getSslClient();
+  const validation = await sslcz.validate({ val_id: valId });
 
-    const [revenueAgg, confirmed, pending, topAgg] = await Promise.all([
-      bookingsCollection
-        .aggregate<{ total: number }>([
-          {
-            $match: {
-              facility_id: { $in: ids },
-              status: { $in: ["confirmed", "pending"] },
-              created_at: { $gte: windowStart },
-            },
-          },
-          { $group: { _id: null, total: { $sum: "$total_price" } } },
-        ])
-        .toArray(),
-      bookingsCollection.countDocuments({
-        facility_id: { $in: ids },
+  const isValidStatus =
+    validation.status === "VALID" || validation.status === "VALIDATED";
+  const paidAmount = Number(validation.amount || 0);
+  const expectedAmount = Number(booking.advance_amount || booking.total_price);
+
+  if (
+    !isValidStatus ||
+    validation.tran_id !== tranId ||
+    Math.abs(paidAmount - expectedAmount) >= 1
+  ) {
+    return { ok: false, reason: "validation_failed" };
+  }
+
+  const isFullPayment = paidAmount >= Number(booking.total_price);
+  const dueAmount = Math.max(0, Number(booking.total_price) - paidAmount);
+
+  await bookings.updateOne(
+    { _id: booking._id },
+    {
+      $set: {
         status: "confirmed",
-        created_at: { $gte: windowStart },
-      }),
-      bookingsCollection.countDocuments({
-        facility_id: { $in: ids },
-        status: "pending",
-      }),
-      bookingsCollection
-        .aggregate<{
-          _id: ObjectId;
-          name: string;
-          bookings: number;
-          revenue: number;
-        }>([
-          {
-            $match: {
-              facility_id: { $in: ids },
-              created_at: { $gte: windowStart },
-            },
-          },
+        payment_status: isFullPayment ? "paid" : "advance_paid",
+        paid_amount: paidAmount,
+        due_amount: dueAmount,
+        val_id: validation.val_id || valId,
+        bank_tran_id: validation.bank_tran_id || null,
+        card_type: validation.card_type || null,
+        paid_at: new Date(),
+        updated_at: new Date(),
+      },
+      $unset: { hold_expires_at: "" },
+    },
+  );
+
+  return { ok: true, booking };
+}
+
+export async function initPayment(req: Request, res: Response) {
+  try {
+    const { booking_id, cus_phone } = req.body as {
+      booking_id?: string;
+      cus_phone?: string;
+    };
+    const user = (req as Request & { user?: { email: string; name?: string } })
+      .user;
+
+    if (!user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+    if (!booking_id || !ObjectId.isValid(booking_id)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Valid booking_id is required" });
+    }
+
+    const db = await getDb();
+    const bookings = db.collection("bookings");
+    await releaseExpiredHolds(bookings);
+
+    const booking = await bookings.findOne({
+      _id: new ObjectId(booking_id),
+      user_email: user.email,
+    });
+
+    if (!booking) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Booking not found" });
+    }
+    if (booking.status !== "pending_payment") {
+      return res.status(400).json({
+        success: false,
+        message: "Booking is expired or already paid",
+      });
+    }
+
+    // SSLCommerz limits tran_id to 30 characters
+    const tranId = `SN_${Date.now()}_${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
+    await bookings.updateOne(
+      { _id: booking._id },
+      { $set: { tran_id: tranId, updated_at: new Date() } },
+    );
+
+    const serverUrl = getServerUrl();
+    const amountToPay = Number(booking.advance_amount || booking.total_price);
+
+    const paymentData = {
+      total_amount: amountToPay,
+      currency: "BDT",
+      tran_id: tranId,
+      success_url: `${serverUrl}/payments/success/${tranId}`,
+      fail_url: `${serverUrl}/payments/fail/${tranId}`,
+      cancel_url: `${serverUrl}/payments/cancel/${tranId}`,
+      ipn_url: `${serverUrl}/payments/ipn`,
+      shipping_method: "NO",
+      product_name: booking.facility_name || "Sports Venue Slot",
+      product_category: "Sports Booking",
+      product_profile: "non-physical-goods",
+      cus_name: user.name || "SportNest Player",
+      cus_email: user.email,
+      cus_add1: "Dhaka",
+      cus_city: "Dhaka",
+      cus_country: "Bangladesh",
+      cus_phone: cus_phone || "01700000000",
+    };
+
+    const sslcz = getSslClient();
+    const apiResponse = await sslcz.init(paymentData);
+
+    if (!apiResponse?.GatewayPageURL) {
+      return res.status(502).json({
+        success: false,
+        message:
+          apiResponse?.failedreason || "Failed to create SSLCommerz session",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      url: apiResponse.GatewayPageURL,
+      tran_id: tranId,
+      advance_amount: amountToPay,
+    });
+  } catch (error) {
+    console.error("SSLCommerz init error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Could not initialize payment" });
+  }
+}
+
+export async function paymentSuccess(req: Request, res: Response) {
+  const tranId = req.params.tranId;
+  const valId = String(req.body?.val_id || "");
+  const clientUrl = getClientUrl();
+
+  try {
+    if (!valId) {
+      return res.redirect(
+        303,
+        `${clientUrl}/payment/fail?tranId=${encodeURIComponent(tranId)}&reason=missing_val_id`,
+      );
+    }
+
+    const result = await verifyAndConfirmTransaction(tranId, valId);
+    if (!result.ok) {
+      return res.redirect(
+        303,
+        `${clientUrl}/payment/fail?tranId=${encodeURIComponent(tranId)}&reason=${result.reason}`,
+      );
+    }
+
+    // 303 switches SSLCommerz's POST into a GET for Next.js App Router
+    return res.redirect(
+      303,
+      `${clientUrl}/payment/success?tranId=${encodeURIComponent(tranId)}`,
+    );
+  } catch (error) {
+    console.error("SSLCommerz success handler error:", error);
+    return res.redirect(
+      303,
+      `${clientUrl}/payment/fail?tranId=${encodeURIComponent(tranId)}`,
+    );
+  }
+}
+
+export async function paymentIpn(req: Request, res: Response) {
+  try {
+    const { tran_id, val_id, status } = req.body || {};
+    if (status === "VALID" && tran_id && val_id) {
+      await verifyAndConfirmTransaction(String(tran_id), String(val_id));
+    }
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("SSLCommerz IPN error:", error);
+    return res.status(500).json({ received: false });
+  }
+}
+
+export async function paymentFail(req: Request, res: Response) {
+  const tranId = req.params.tranId;
+  const db = await getDb();
+
+  await db.collection("bookings").updateOne(
+    { tran_id: tranId, status: "pending_payment" },
+    {
+      $set: {
+        status: "cancelled",
+        payment_status: "failed",
+        updated_at: new Date(),
+      },
+      $unset: { hold_expires_at: "" },
+    },
+  );
+
+  return res.redirect(
+    303,
+    `${getClientUrl()}/payment/fail?tranId=${encodeURIComponent(tranId)}`,
+  );
+}
+
+export async function paymentCancel(req: Request, res: Response) {
+  const tranId = req.params.tranId;
+  const db = await getDb();
+
+  await db.collection("bookings").updateOne(
+    { tran_id: tranId, status: "pending_payment" },
+    {
+      $set: {
+        status: "cancelled",
+        payment_status: "cancelled",
+        updated_at: new Date(),
+      },
+      $unset: { hold_expires_at: "" },
+    },
+  );
+
+  return res.redirect(
+    303,
+    `${getClientUrl()}/payment/cancel?tranId=${encodeURIComponent(tranId)}`,
+  );
+}
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\stats.controller.ts =====
+import type { Request, Response } from "express";
+import { getDb } from "../config/db";
+import { releaseExpiredHolds } from "../utils/booking-holds";
+
+type AuthRequest = Request & {
+  user?: {
+    email: string;
+    role: "admin" | "owner" | "user";
+  };
+};
+
+const PAID_STATUSES = ["advance_paid", "paid"] as const;
+
+function parseWindowDays(raw: unknown): 7 | 30 | 90 {
+  const num = Number(raw);
+  if (num === 7 || num === 90) return num;
+  return 30;
+}
+
+function getWindowStart(days: number): Date {
+  const d = new Date();
+  d.setUTCHours(0, 0, 0, 0);
+  d.setUTCDate(d.getUTCDate() - (days - 1));
+  return d;
+}
+
+function formatIsoDate(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+async function buildDashboardStats(
+  scopeFilter: Record<string, unknown>,
+  facilityScopeFilter: Record<string, unknown>,
+  windowDays: 7 | 30 | 90,
+) {
+  const db = await getDb();
+  const bookings = db.collection("bookings");
+  const facilities = db.collection("facilities");
+
+  await releaseExpiredHolds(bookings);
+
+  const windowStart = getWindowStart(windowDays);
+  const windowMatch = {
+    ...scopeFilter,
+    created_at: { $gte: windowStart },
+  };
+
+  const [totalFacilities, kpiAgg, trendAgg, sportSplitAgg, topVenuesAgg] =
+    await Promise.all([
+      facilities.countDocuments(facilityScopeFilter),
+
+      bookings
+        .aggregate([
+          { $match: scopeFilter },
           {
             $group: {
-              _id: "$facility_id",
-              name: { $first: "$facility_name" },
-              bookings: { $sum: 1 },
-              revenue: {
+              _id: null,
+              totalBookings: { $sum: 1 },
+              confirmedBookings: {
+                $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
+              },
+              pendingBookings: {
                 $sum: {
                   $cond: [
-                    { $in: ["$status", ["confirmed", "pending"]] },
-                    "$total_price",
+                    { $in: ["$status", ["pending", "pending_payment"]] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              cancelledBookings: {
+                $sum: {
+                  $cond: [{ $in: ["$status", ["cancelled", "expired"]] }, 1, 0],
+                },
+              },
+              // Only verified gateway payments count as collected revenue
+              totalRevenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+              // Remaining balance to collect at the venue for confirmed bookings
+              dueAtVenue: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ["$status", "confirmed"] },
+                        { $in: ["$payment_status", [...PAID_STATUSES]] },
+                      ],
+                    },
+                    { $ifNull: ["$due_amount", 0] },
                     0,
                   ],
                 },
               },
             },
           },
-          { $sort: { revenue: -1 } },
-          { $limit: 5 },
         ])
         .toArray(),
-    ]);
 
-    res.status(200).json({
-      success: true,
-      data: {
-        window: windowDays,
-        kpis: {
-          totalRevenue: revenueAgg[0]?.total ?? 0,
-          confirmedBookings: confirmed,
-          pendingBookings: pending,
-          totalFacilities: ids.length,
-        },
-        topFacilities: topAgg.map((r) => ({
-          facility_id: r._id.toString(),
-          name: r.name,
-          bookings: r.bookings,
-          revenue: r.revenue,
-        })),
-      },
-    });
-  } catch (err) {
-    next(err);
-  }
-};
-
-// GET /stats/customer â€” the logged-in user's own booking summary
-export const getCustomerStats = async (
-  req: Request,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    if (!req.user) {
-      res
-        .status(401)
-        .json({ success: false, message: "Authentication required." });
-      return;
-    }
-
-    const email = req.user.email;
-    const today = new Date().toISOString().slice(0, 10);
-
-    const [upcomingAgg, allAgg, monthlyAgg] = await Promise.all([
-      // Upcoming confirmed bookings
-      bookingsCollection.countDocuments({
-        user_email: email,
-        status: "confirmed",
-        booking_date: { $gte: today },
-      }),
-      // Aggregate over all of the user's bookings
-      bookingsCollection
-        .aggregate<{ hours: number; spent: number; totalBookings: number }>([
-          { $match: { user_email: email } },
-          {
-            $group: {
-              _id: null,
-              hours: { $sum: "$hours" },
-              spent: {
-                $sum: {
-                  $cond: [{ $eq: ["$status", "confirmed"] }, "$total_price", 0],
-                },
-              },
-              totalBookings: { $sum: 1 },
-            },
-          },
-        ])
-        .toArray(),
-      // Monthly activity for the last 6 months
-      bookingsCollection
-        .aggregate<{ _id: string; count: number; spent: number }>([
-          { $match: { user_email: email } },
+      bookings
+        .aggregate([
+          { $match: windowMatch },
           {
             $group: {
               _id: {
-                $dateToString: {
-                  format: "%Y-%m",
-                  date: "$created_at",
-                  timezone: "UTC",
-                },
+                $dateToString: { format: "%Y-%m-%d", date: "$created_at" },
               },
-              count: { $sum: 1 },
-              spent: {
+              bookings: { $sum: 1 },
+              revenue: {
                 $sum: {
-                  $cond: [{ $eq: ["$status", "confirmed"] }, "$total_price", 0],
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
                 },
               },
             },
           },
           { $sort: { _id: 1 } },
-          { $limit: 6 },
+        ])
+        .toArray(),
+
+      bookings
+        .aggregate([
+          {
+            $match: {
+              ...windowMatch,
+              status: { $nin: ["cancelled", "expired"] },
+            },
+          },
+          {
+            $group: {
+              _id: { $ifNull: ["$facility_type", "Other"] },
+              count: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { count: -1 } },
+        ])
+        .toArray(),
+
+      bookings
+        .aggregate([
+          {
+            $match: {
+              ...windowMatch,
+              status: "confirmed",
+            },
+          },
+          {
+            $group: {
+              _id: "$facility_id",
+              facility_name: {
+                $first: { $ifNull: ["$facility_name", "Venue"] },
+              },
+              bookings: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { revenue: -1, bookings: -1 } },
+          { $limit: 5 },
         ])
         .toArray(),
     ]);
 
-    const totals = allAgg[0] ?? { hours: 0, spent: 0, totalBookings: 0 };
+  const kpi = kpiAgg[0] || {
+    totalBookings: 0,
+    confirmedBookings: 0,
+    pendingBookings: 0,
+    cancelledBookings: 0,
+    totalRevenue: 0,
+    dueAtVenue: 0,
+  };
 
-    res.status(200).json({
+  // Fill every day in the window so the Recharts line chart has no date gaps
+  const trendMap = new Map(
+    trendAgg.map((row) => [
+      String(row._id),
+      { bookings: Number(row.bookings), revenue: Number(row.revenue) },
+    ]),
+  );
+
+  const trend: Array<{ date: string; bookings: number; revenue: number }> = [];
+  for (let i = 0; i < windowDays; i++) {
+    const d = new Date(windowStart);
+    d.setUTCDate(windowStart.getUTCDate() + i);
+    const key = formatIsoDate(d);
+    const hit = trendMap.get(key);
+    trend.push({
+      date: key,
+      bookings: hit?.bookings ?? 0,
+      revenue: hit?.revenue ?? 0,
+    });
+  }
+
+  return {
+    window: windowDays,
+    kpis: {
+      totalFacilities,
+      totalBookings: Number(kpi.totalBookings),
+      confirmedBookings: Number(kpi.confirmedBookings),
+      pendingBookings: Number(kpi.pendingBookings),
+      cancelledBookings: Number(kpi.cancelledBookings),
+      totalRevenue: Number(kpi.totalRevenue),
+      dueAtVenue: Number(kpi.dueAtVenue),
+    },
+    trend,
+    sportSplit: sportSplitAgg.map((row) => ({
+      sport: String(row._id),
+      count: Number(row.count),
+      revenue: Number(row.revenue),
+    })),
+    topFacilities: topVenuesAgg.map((row) => ({
+      facility_id: String(row._id),
+      facility_name: String(row.facility_name),
+      bookings: Number(row.bookings),
+      revenue: Number(row.revenue),
+    })),
+  };
+}
+
+export async function getAdminStats(req: AuthRequest, res: Response) {
+  try {
+    const windowDays = parseWindowDays(req.query.window);
+    const data = await buildDashboardStats({}, {}, windowDays);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    console.error("getAdminStats error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load admin stats" });
+  }
+}
+
+export async function getOwnerStats(req: AuthRequest, res: Response) {
+  try {
+    if (!req.user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+    const windowDays = parseWindowDays(req.query.window);
+    const data = await buildDashboardStats(
+      { owner_email: req.user.email },
+      { owner_email: req.user.email },
+      windowDays,
+    );
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    console.error("getOwnerStats error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load owner stats" });
+  }
+}
+
+export async function getCustomerStats(req: AuthRequest, res: Response) {
+  try {
+    if (!req.user?.email) {
+      return res.status(401).json({ success: false, message: "Unauthorized" });
+    }
+
+    const db = await getDb();
+    const bookings = db.collection("bookings");
+
+    await releaseExpiredHolds(bookings);
+
+    const sixMonthsAgo = new Date();
+    sixMonthsAgo.setUTCDate(1);
+    sixMonthsAgo.setUTCHours(0, 0, 0, 0);
+    sixMonthsAgo.setUTCMonth(sixMonthsAgo.getUTCMonth() - 5);
+
+    const [summaryAgg, monthlyAgg] = await Promise.all([
+      bookings
+        .aggregate([
+          { $match: { user_email: req.user.email } },
+          {
+            $group: {
+              _id: null,
+              totalBookings: { $sum: 1 },
+              confirmedBookings: {
+                $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
+              },
+              pendingBookings: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$status", ["pending", "pending_payment"]] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              totalSpent: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+              dueAtVenue: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ["$status", "confirmed"] },
+                        { $in: ["$payment_status", [...PAID_STATUSES]] },
+                      ],
+                    },
+                    { $ifNull: ["$due_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      bookings
+        .aggregate([
+          {
+            $match: {
+              user_email: req.user.email,
+              created_at: { $gte: sixMonthsAgo },
+              status: { $nin: ["cancelled", "expired"] },
+            },
+          },
+          {
+            $group: {
+              _id: {
+                $dateToString: { format: "%Y-%m", date: "$created_at" },
+              },
+              bookings: { $sum: 1 },
+              spent: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ])
+        .toArray(),
+    ]);
+
+    const summary = summaryAgg[0] || {
+      totalBookings: 0,
+      confirmedBookings: 0,
+      pendingBookings: 0,
+      totalSpent: 0,
+      dueAtVenue: 0,
+    };
+
+    const monthMap = new Map(
+      monthlyAgg.map((m) => [
+        String(m._id),
+        { bookings: Number(m.bookings), spent: Number(m.spent) },
+      ]),
+    );
+
+    const monthlyActivity: Array<{
+      month: string;
+      bookings: number;
+      spent: number;
+    }> = [];
+
+    for (let i = 0; i < 6; i++) {
+      const d = new Date(sixMonthsAgo);
+      d.setUTCMonth(sixMonthsAgo.getUTCMonth() + i);
+      const key = d.toISOString().slice(0, 7);
+      const hit = monthMap.get(key);
+      monthlyActivity.push({
+        month: key,
+        bookings: hit?.bookings ?? 0,
+        spent: hit?.spent ?? 0,
+      });
+    }
+
+    return res.status(200).json({
       success: true,
       data: {
-        kpis: {
-          upcomingMatches: upcomingAgg,
-          totalHoursPlayed: Number(totals.hours.toFixed(2)),
-          totalSpent: Number(totals.spent.toFixed(2)),
-          totalBookings: totals.totalBookings,
-        },
-        monthlyActivity: monthlyAgg.map((r) => ({
-          month: r._id,
-          count: r.count,
-          spent: r.spent,
-        })),
+        totalBookings: Number(summary.totalBookings),
+        confirmedBookings: Number(summary.confirmedBookings),
+        pendingBookings: Number(summary.pendingBookings),
+        totalSpent: Number(summary.totalSpent),
+        dueAtVenue: Number(summary.dueAtVenue),
+        monthlyActivity,
       },
     });
-  } catch (err) {
-    next(err);
+  } catch (error) {
+    console.error("getCustomerStats error:", error);
+    return res
+      .status(500)
+      .json({ success: false, message: "Failed to load customer stats" });
   }
-};
+}
 
 ===== D:\PH\Full Stack\SportNest\sportnest-server\src\controllers\upload.controller.ts =====
 import type { NextFunction, Request, Response } from "express";
@@ -1639,7 +1746,7 @@ const uploadBufferToCloudinary = (
     stream.end(buffer);
   });
 
-// POST /uploads â€” protected, accepts 1â€“6 image files under "files"
+// POST /uploads â€” admin-only, accepts 1â€“6 image files under "files"
 export const uploadImages = async (
   req: Request,
   res: Response,
@@ -1703,7 +1810,7 @@ export const uploadImages = async (
   }
 };
 
-// DELETE /uploads/:publicId â€” protected, best-effort cleanup
+// DELETE /uploads?publicId=sportnest/facilities/... â€” admin-only cleanup
 export const deleteImage = async (
   req: Request,
   res: Response,
@@ -1717,8 +1824,8 @@ export const deleteImage = async (
       return;
     }
 
-    const raw = req.params.publicId;
-    const publicId = Array.isArray(raw) ? raw.join("/") : raw;
+    const raw = req.query.publicId;
+    const publicId = typeof raw === "string" ? raw.trim() : "";
 
     if (!publicId || !publicId.startsWith("sportnest/")) {
       res.status(400).json({ success: false, message: "Invalid public id." });
@@ -1733,140 +1840,114 @@ export const deleteImage = async (
 };
 
 ===== D:\PH\Full Stack\SportNest\sportnest-server\src\index.ts =====
+import "dotenv/config";
 import dns from "node:dns";
-if (process.env.NODE_ENV !== "production") {
-  dns.setServers(["8.8.8.8", "8.8.4.4"]);
+
+if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+  dns.setServers(["8.8.8.8", "1.1.1.1"]);
 }
 
 import express, {
-  type Express,
+  type NextFunction,
   type Request,
   type Response,
-  type NextFunction,
 } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
-import { env } from "./config/env";
-import { connectToMongoDB } from "./config/db";
+
 import authRoutes from "./routes/auth.routes";
 import facilityRoutes from "./routes/facility.routes";
 import bookingRoutes from "./routes/booking.routes";
-import statsRoutes from "./routes/stats.routes";
 import uploadRoutes from "./routes/upload.routes";
+import statsRoutes from "./routes/stats.routes";
+import paymentRoutes from "./routes/payment.routes";
 
-const app: Express = express();
+const app = express();
 
-// Trust Vercel's reverse proxy in production so rate limiting reads real client IPs
-if (env.NODE_ENV === "production") {
-  app.set("trust proxy", 1);
-}
+// Required on Vercel so secure cookies and rate-limiter read X-Forwarded-* headers
+app.set("trust proxy", 1);
 
-const allowedOrigins = Array.from(
-  new Set(
-    env.NODE_ENV === "production"
-      ? [env.CLIENT_URL]
-      : [env.CLIENT_URL, "http://localhost:3000"],
-  ),
+const allowedOrigins = [process.env.CLIENT_URL, "http://localhost:3000"]
+  .filter((origin): origin is string => Boolean(origin))
+  .map((origin) => origin.replace(/\/+$/, ""));
+
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  }),
 );
 
-// Security & core middleware
-app.use(helmet());
 app.use(
   cors({
-    origin: allowedOrigins,
-    credentials: true,
-    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  }),
-);
-
-app.use(
-  rateLimit({
-    windowMs: 60 * 1000,
-    limit: 100,
-    message: {
-      success: false,
-      message: "Too many requests. Please try again later.",
+    origin(origin, callback) {
+      // Allow server-to-server calls (SSLCommerz IPN/callbacks, curl, Next.js SSR)
+      if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ""))) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS blocked origin: ${origin}`));
     },
+    credentials: true,
   }),
 );
 
-app.use(express.json());
 app.use(cookieParser());
+app.use(express.json({ limit: "1mb" }));
 
-// Request logger middleware
-app.use((req: Request, _res: Response, next: NextFunction): void => {
-  console.log(`${req.method} ${req.url}`);
-  next();
+// Required for SSLCommerz POST form-encoded callbacks (/payments/success, /fail, /cancel, /ipn)
+app.use(express.urlencoded({ extended: true }));
+
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => req.path.startsWith("/payments/"),
 });
 
-// Health check route (runs WITHOUT waiting on MongoDB)
-app.get("/", (_req: Request, res: Response): void => {
+app.use(apiLimiter);
+
+app.get("/", (_req, res) => {
   res.status(200).json({
     success: true,
-    message: "SportNest server is running.",
+    service: "sportnest-server",
+    status: "ok",
   });
 });
 
-// Database connection middleware (runs for all API routes below)
-app.use(
-  async (_req: Request, _res: Response, next: NextFunction): Promise<void> => {
-    try {
-      await connectToMongoDB();
-      next();
-    } catch (error: unknown) {
-      next(error);
-    }
-  },
-);
+app.get("/health", (_req, res) => {
+  res.status(200).json({ success: true, status: "healthy" });
+});
 
-// API Routes
 app.use("/auth", authRoutes);
 app.use("/facilities", facilityRoutes);
 app.use("/bookings", bookingRoutes);
-app.use("/stats", statsRoutes);
 app.use("/uploads", uploadRoutes);
+app.use("/stats", statsRoutes);
+app.use("/payments", paymentRoutes);
 
-// 404 Not Found handler (JSON instead of Express default HTML)
-app.use((_req: Request, res: Response): void => {
-  res.status(404).json({
+app.use((_req, res) => {
+  res.status(404).json({ success: false, message: "Route not found" });
+});
+
+app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled Express error:", err);
+  res.status(500).json({
     success: false,
-    message: "Route not found.",
+    message: err.message || "Internal server error",
   });
 });
 
-// Global Error Handler (Express requires all 4 parameters to recognize error middleware)
-app.use(
-  (err: unknown, _req: Request, res: Response, _next: NextFunction): void => {
-    if (err instanceof SyntaxError && "status" in err && err.status === 400) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid JSON payload.",
-      });
-      return;
-    }
+const PORT = Number(process.env.PORT) || 5006;
 
-    const message =
-      err instanceof Error ? err.message : "Internal server error.";
-    console.error("Unhandled server error:", err);
-
-    res.status(500).json({
-      success: false,
-      message:
-        env.NODE_ENV === "production" ? "Internal server error." : message,
-    });
-  },
-);
-
-export default app;
-
-if (env.NODE_ENV !== "production") {
-  app.listen(env.PORT, () => {
-    console.log(`SportNest server listening on http://localhost:${env.PORT}`);
+if (!process.env.VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`SportNest server running on http://localhost:${PORT}`);
   });
 }
+
+export default app;
 
 ===== D:\PH\Full Stack\SportNest\sportnest-server\src\middleware\auth.middleware.ts =====
 import type { Request, Response, NextFunction } from "express";
@@ -2110,8 +2191,8 @@ const writeLimiter = rateLimit({
 // Public browse
 router.get("/", getFacilities);
 
-// Protected admin list (used by AdminDashboard "All Venues" tab)
-router.get("/my-facilities", verifyToken, getMyFacilities);
+// Protected admin list
+router.get("/my-facilities", verifyToken, requireAdmin, getMyFacilities);
 
 // Public single facility
 router.get("/:id", getFacilityById);
@@ -2120,6 +2201,30 @@ router.get("/:id", getFacilityById);
 router.post("/", writeLimiter, verifyToken, requireAdmin, createFacility);
 router.patch("/:id", writeLimiter, verifyToken, requireAdmin, updateFacility);
 router.delete("/:id", writeLimiter, verifyToken, requireAdmin, deleteFacility);
+
+export default router;
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\routes\payment.routes.ts =====
+import { Router } from "express";
+import { verifyToken } from "../middlewares/auth.middleware";
+import {
+  initPayment,
+  paymentCancel,
+  paymentFail,
+  paymentIpn,
+  paymentSuccess,
+} from "../controllers/payment.controller";
+
+const router = Router();
+
+// Logged-in customer starts checkout
+router.post("/init", verifyToken, initPayment);
+
+// SSLCommerz server callbacks (must stay public â€” SSLCommerz sends no auth cookie)
+router.post("/success/:tranId", paymentSuccess);
+router.post("/fail/:tranId", paymentFail);
+router.post("/cancel/:tranId", paymentCancel);
+router.post("/ipn", paymentIpn);
 
 export default router;
 
@@ -2172,13 +2277,7 @@ router.post(
   uploadImages,
 );
 
-router.delete(
-  "/{*publicId}",
-  uploadLimiter,
-  verifyToken,
-  requireAdmin,
-  deleteImage,
-);
+router.delete("/", uploadLimiter, verifyToken, requireAdmin, deleteImage);
 
 export default router;
 
@@ -2758,4 +2857,53 @@ export type BookingDocument = {
   status: BookingStatus;
   created_at: Date;
 };
+
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\types\sslcommerz-lts.d.ts =====
+declare module "sslcommerz-lts" {
+  export default class SSLCommerzPayment {
+    constructor(store_id: string, store_passwd: string, live?: boolean);
+    init(data: Record<string, unknown>): Promise<{
+      status?: string;
+      GatewayPageURL?: string;
+      failedreason?: string;
+    }>;
+    validate(data: { val_id: string }): Promise<{
+      status?: string;
+      tran_id?: string;
+      val_id?: string;
+      amount?: string;
+      store_amount?: string;
+      bank_tran_id?: string;
+      card_type?: string;
+      currency_type?: string;
+    }>;
+  }
+}
+===== D:\PH\Full Stack\SportNest\sportnest-server\src\utils\booking-holds.ts =====
+import type { Collection } from "mongodb";
+
+export const ADVANCE_RATE = 0.3; // 30% advance deposit
+export const HOLD_MINUTES = 15;
+
+export function calculateAdvanceAmount(totalPrice: number): number {
+  // SSLCommerz requires a minimum transaction of 10 BDT
+  const thirtyPercent = Math.round(totalPrice * ADVANCE_RATE);
+  return Math.min(totalPrice, Math.max(10, thirtyPercent));
+}
+
+export async function releaseExpiredHolds(bookings: Collection) {
+  await bookings.updateMany(
+    {
+      status: "pending_payment",
+      hold_expires_at: { $lte: new Date() },
+    },
+    {
+      $set: {
+        status: "expired",
+        payment_status: "expired",
+        updated_at: new Date(),
+      },
+    },
+  );
+}
 

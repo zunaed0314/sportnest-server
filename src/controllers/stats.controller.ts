@@ -1,211 +1,280 @@
 import type { NextFunction, Request, Response } from "express";
-import { ObjectId } from "mongodb";
+import type { Filter } from "mongodb";
 import { bookingsCollection, facilitiesCollection } from "../config/db";
 import { statsQuerySchema } from "../schemas/stats.schema";
+import type { BookingDocument, FacilityDocument } from "../types/models";
+import { releaseExpiredHolds } from "../utils/booking-holds";
+
+const PAID_STATUSES = ["advance_paid", "paid"] as const;
 
 const getWindowStart = (days: number): Date => {
   const d = new Date();
-  d.setUTCDate(d.getUTCDate() - days);
   d.setUTCHours(0, 0, 0, 0);
+  d.setUTCDate(d.getUTCDate() - (days - 1));
   return d;
 };
 
-const isoDay = (date: Date): string => date.toISOString().slice(0, 10);
+const formatIsoDate = (d: Date): string => d.toISOString().slice(0, 10);
 
-// GET /stats/admin — platform-wide KPIs, trend, sport split, top venues
+async function buildDashboardStats(
+  scopeFilter: Filter<BookingDocument>,
+  facilityScopeFilter: Filter<FacilityDocument>,
+  windowDays: 7 | 30 | 90,
+) {
+  await releaseExpiredHolds();
+
+  const windowStart = getWindowStart(windowDays);
+  const windowMatch: Filter<BookingDocument> = {
+    ...scopeFilter,
+    created_at: { $gte: windowStart },
+  };
+
+  const [totalFacilities, kpiAgg, trendAgg, sportSplitAgg, topVenuesAgg] =
+    await Promise.all([
+      facilitiesCollection.countDocuments(facilityScopeFilter),
+
+      bookingsCollection
+        .aggregate([
+          { $match: scopeFilter },
+          {
+            $group: {
+              _id: null,
+              totalBookings: { $sum: 1 },
+              confirmedBookings: {
+                $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
+              },
+              pendingBookings: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$status", ["pending", "pending_payment"]] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              cancelledBookings: {
+                $sum: {
+                  $cond: [{ $in: ["$status", ["cancelled", "expired"]] }, 1, 0],
+                },
+              },
+              // Only verified gateway payments count as collected revenue
+              totalRevenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+              // Remaining balance due at the venue for confirmed bookings
+              dueAtVenue: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ["$status", "confirmed"] },
+                        { $in: ["$payment_status", [...PAID_STATUSES]] },
+                      ],
+                    },
+                    { $ifNull: ["$due_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+        ])
+        .toArray(),
+
+      bookingsCollection
+        .aggregate([
+          { $match: windowMatch },
+          {
+            $group: {
+              _id: {
+                $dateToString: { format: "%Y-%m-%d", date: "$created_at" },
+              },
+              bookings: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ])
+        .toArray(),
+
+      bookingsCollection
+        .aggregate([
+          {
+            $match: {
+              ...windowMatch,
+              status: { $nin: ["cancelled", "expired"] },
+            },
+          },
+          {
+            $lookup: {
+              from: "facilities",
+              localField: "facility_id",
+              foreignField: "_id",
+              as: "facilityDoc",
+            },
+          },
+          {
+            $addFields: {
+              resolved_sport: {
+                $ifNull: [
+                  "$facility_type",
+                  {
+                    $ifNull: [
+                      { $arrayElemAt: ["$facilityDoc.facility_type", 0] },
+                      "Other",
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+          {
+            $group: {
+              _id: "$resolved_sport",
+              count: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { count: -1 } },
+        ])
+        .toArray(),
+
+      bookingsCollection
+        .aggregate([
+          {
+            $match: {
+              ...windowMatch,
+              status: "confirmed",
+            },
+          },
+          {
+            $group: {
+              _id: "$facility_id",
+              facility_name: {
+                $first: { $ifNull: ["$facility_name", "Venue"] },
+              },
+              bookings: { $sum: 1 },
+              revenue: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+            },
+          },
+          { $sort: { revenue: -1, bookings: -1 } },
+          { $limit: 5 },
+        ])
+        .toArray(),
+    ]);
+
+  const kpi = kpiAgg[0] ?? {
+    totalBookings: 0,
+    confirmedBookings: 0,
+    pendingBookings: 0,
+    cancelledBookings: 0,
+    totalRevenue: 0,
+    dueAtVenue: 0,
+  };
+
+  const trendMap = new Map(
+    trendAgg.map((row) => [
+      String(row._id),
+      { bookings: Number(row.bookings), revenue: Number(row.revenue) },
+    ]),
+  );
+
+  const trend: Array<{ date: string; bookings: number; revenue: number }> = [];
+  for (let i = 0; i < windowDays; i++) {
+    const d = new Date(windowStart);
+    d.setUTCDate(windowStart.getUTCDate() + i);
+    const key = formatIsoDate(d);
+    const hit = trendMap.get(key);
+    trend.push({
+      date: key,
+      bookings: hit?.bookings ?? 0,
+      revenue: hit?.revenue ?? 0,
+    });
+  }
+
+  return {
+    window: windowDays,
+    kpis: {
+      totalFacilities,
+      totalBookings: Number(kpi.totalBookings),
+      confirmedBookings: Number(kpi.confirmedBookings),
+      pendingBookings: Number(kpi.pendingBookings),
+      cancelledBookings: Number(kpi.cancelledBookings),
+      totalRevenue: Number(kpi.totalRevenue),
+      dueAtVenue: Number(kpi.dueAtVenue),
+    },
+    trend,
+    sportSplit: sportSplitAgg.map((row) => ({
+      sport: String(row._id),
+      count: Number(row.count),
+      revenue: Number(row.revenue),
+    })),
+    topFacilities: topVenuesAgg.map((row) => ({
+      facility_id: String(row._id),
+      facility_name: String(row.facility_name),
+      bookings: Number(row.bookings),
+      revenue: Number(row.revenue),
+    })),
+  };
+}
+
+// GET /stats/admin?window=7|30|90
 export const getAdminStats = async (
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> => {
   try {
-    if (!req.user || req.user.role !== "admin") {
-      res
-        .status(403)
-        .json({ success: false, message: "Admin privileges required." });
-      return;
-    }
-
     const parsed = statsQuerySchema.safeParse(req.query);
     if (!parsed.success) {
       res.status(400).json({
         success: false,
-        message: "Invalid query.",
+        message: "Invalid query parameters.",
         errors: parsed.error.issues,
       });
       return;
     }
 
-    const windowDays = parsed.data.window ?? 30;
-    const windowStart = getWindowStart(windowDays);
+    const windowDays = (parsed.data.window ?? 30) as 7 | 30 | 90;
+    const data = await buildDashboardStats({}, {}, windowDays);
 
-    const [
-      totalRevenueAgg,
-      pendingAgg,
-      confirmedAgg,
-      activeVenues,
-      totalBookingsAgg,
-    ] = await Promise.all([
-      bookingsCollection
-        .aggregate<{
-          total: number;
-        }>([
-          {
-            $match: {
-              status: { $in: ["confirmed", "pending"] },
-              created_at: { $gte: windowStart },
-            },
-          },
-          { $group: { _id: null, total: { $sum: "$total_price" } } },
-        ])
-        .toArray(),
-      bookingsCollection.countDocuments({ status: "pending" }),
-      bookingsCollection.countDocuments({
-        status: "confirmed",
-        created_at: { $gte: windowStart },
-      }),
-      facilitiesCollection.countDocuments({}),
-      bookingsCollection.countDocuments({ created_at: { $gte: windowStart } }),
-    ]);
-
-    const trendAgg = await bookingsCollection
-      .aggregate<{
-        _id: string;
-        bookings: number;
-        revenue: number;
-      }>([
-        { $match: { created_at: { $gte: windowStart } } },
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: "%Y-%m-%d",
-                date: "$created_at",
-                timezone: "UTC",
-              },
-            },
-            bookings: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $in: ["$status", ["confirmed", "pending"]] },
-                  "$total_price",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { _id: 1 } },
-      ])
-      .toArray();
-
-    const trendMap = new Map(trendAgg.map((r) => [r._id, r]));
-    const trend: Array<{ date: string; bookings: number; revenue: number }> =
-      [];
-    for (let i = windowDays - 1; i >= 0; i--) {
-      const d = new Date();
-      d.setUTCDate(d.getUTCDate() - i);
-      const key = isoDay(d);
-      const row = trendMap.get(key);
-      trend.push({
-        date: key,
-        bookings: row?.bookings ?? 0,
-        revenue: row?.revenue ?? 0,
-      });
-    }
-
-    const sportAgg = await bookingsCollection
-      .aggregate<{ _id: string; count: number; revenue: number }>([
-        { $match: { created_at: { $gte: windowStart } } },
-        {
-          $lookup: {
-            from: "facilities",
-            localField: "facility_id",
-            foreignField: "_id",
-            as: "facility",
-          },
-        },
-        { $unwind: "$facility" },
-        {
-          $group: {
-            _id: "$facility.facility_type",
-            count: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $in: ["$status", ["confirmed", "pending"]] },
-                  "$total_price",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { count: -1 } },
-      ])
-      .toArray();
-
-    const topVenuesAgg = await bookingsCollection
-      .aggregate<{
-        _id: ObjectId;
-        name: string;
-        bookings: number;
-        revenue: number;
-      }>([
-        { $match: { created_at: { $gte: windowStart } } },
-        {
-          $group: {
-            _id: "$facility_id",
-            name: { $first: "$facility_name" },
-            bookings: { $sum: 1 },
-            revenue: {
-              $sum: {
-                $cond: [
-                  { $in: ["$status", ["confirmed", "pending"]] },
-                  "$total_price",
-                  0,
-                ],
-              },
-            },
-          },
-        },
-        { $sort: { bookings: -1 } },
-        { $limit: 5 },
-      ])
-      .toArray();
-
-    res.status(200).json({
-      success: true,
-      data: {
-        window: windowDays,
-        kpis: {
-          totalRevenue: totalRevenueAgg[0]?.total ?? 0,
-          pendingApprovals: pendingAgg,
-          confirmedBookings: confirmedAgg,
-          activeVenues,
-          totalBookings: totalBookingsAgg,
-        },
-        trend,
-        bySport: sportAgg.map((r) => ({
-          sport: r._id,
-          count: r.count,
-          revenue: r.revenue,
-        })),
-        topVenues: topVenuesAgg.map((r) => ({
-          facility_id: r._id.toString(),
-          name: r.name,
-          bookings: r.bookings,
-          revenue: r.revenue,
-        })),
-      },
-    });
-  } catch (err) {
-    next(err);
+    res.status(200).json({ success: true, data });
+  } catch (error: unknown) {
+    next(error);
   }
 };
 
-// GET /stats/owner — the logged-in user's owned-facility performance
+// GET /stats/owner?window=7|30|90
 export const getOwnerStats = async (
   req: Request,
   res: Response,
@@ -213,9 +282,10 @@ export const getOwnerStats = async (
 ): Promise<void> => {
   try {
     if (!req.user) {
-      res
-        .status(401)
-        .json({ success: false, message: "Authentication required." });
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
       return;
     }
 
@@ -223,121 +293,37 @@ export const getOwnerStats = async (
     if (!parsed.success) {
       res.status(400).json({
         success: false,
-        message: "Invalid query.",
+        message: "Invalid query parameters.",
         errors: parsed.error.issues,
       });
       return;
     }
 
-    const windowDays = parsed.data.window ?? 30;
-    const windowStart = getWindowStart(windowDays);
-
-    const ownedIds = await facilitiesCollection
-      .find<{
-        _id: ObjectId;
-      }>({ owner_email: req.user.email }, { projection: { _id: 1 } })
+    const ownedFacilities = await facilitiesCollection
+      .find({ owner_email: req.user.email }, { projection: { _id: 1 } })
       .toArray();
 
-    if (ownedIds.length === 0) {
-      res.status(200).json({
-        success: true,
-        data: {
-          window: windowDays,
-          kpis: {
-            totalRevenue: 0,
-            confirmedBookings: 0,
-            pendingBookings: 0,
-            totalFacilities: 0,
-          },
-          topFacilities: [],
-        },
-      });
-      return;
-    }
+    const ownedIds = ownedFacilities.map((f) => f._id);
+    const windowDays = (parsed.data.window ?? 30) as 7 | 30 | 90;
 
-    const ids = ownedIds.map((f) => f._id);
-
-    const [revenueAgg, confirmed, pending, topAgg] = await Promise.all([
-      bookingsCollection
-        .aggregate<{ total: number }>([
-          {
-            $match: {
-              facility_id: { $in: ids },
-              status: { $in: ["confirmed", "pending"] },
-              created_at: { $gte: windowStart },
-            },
-          },
-          { $group: { _id: null, total: { $sum: "$total_price" } } },
-        ])
-        .toArray(),
-      bookingsCollection.countDocuments({
-        facility_id: { $in: ids },
-        status: "confirmed",
-        created_at: { $gte: windowStart },
-      }),
-      bookingsCollection.countDocuments({
-        facility_id: { $in: ids },
-        status: "pending",
-      }),
-      bookingsCollection
-        .aggregate<{
-          _id: ObjectId;
-          name: string;
-          bookings: number;
-          revenue: number;
-        }>([
-          {
-            $match: {
-              facility_id: { $in: ids },
-              created_at: { $gte: windowStart },
-            },
-          },
-          {
-            $group: {
-              _id: "$facility_id",
-              name: { $first: "$facility_name" },
-              bookings: { $sum: 1 },
-              revenue: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$status", ["confirmed", "pending"]] },
-                    "$total_price",
-                    0,
-                  ],
-                },
-              },
-            },
-          },
-          { $sort: { revenue: -1 } },
-          { $limit: 5 },
-        ])
-        .toArray(),
-    ]);
-
-    res.status(200).json({
-      success: true,
-      data: {
-        window: windowDays,
-        kpis: {
-          totalRevenue: revenueAgg[0]?.total ?? 0,
-          confirmedBookings: confirmed,
-          pendingBookings: pending,
-          totalFacilities: ids.length,
-        },
-        topFacilities: topAgg.map((r) => ({
-          facility_id: r._id.toString(),
-          name: r.name,
-          bookings: r.bookings,
-          revenue: r.revenue,
-        })),
+    const data = await buildDashboardStats(
+      {
+        $or: [
+          { owner_email: req.user.email },
+          { facility_id: { $in: ownedIds } },
+        ],
       },
-    });
-  } catch (err) {
-    next(err);
+      { owner_email: req.user.email },
+      windowDays,
+    );
+
+    res.status(200).json({ success: true, data });
+  } catch (error: unknown) {
+    next(error);
   }
 };
 
-// GET /stats/customer — the logged-in user's own booking summary
+// GET /stats/customer
 export const getCustomerStats = async (
   req: Request,
   res: Response,
@@ -345,88 +331,144 @@ export const getCustomerStats = async (
 ): Promise<void> => {
   try {
     if (!req.user) {
-      res
-        .status(401)
-        .json({ success: false, message: "Authentication required." });
+      res.status(401).json({
+        success: false,
+        message: "Authentication required.",
+      });
       return;
     }
 
-    const email = req.user.email;
-    const today = new Date().toISOString().slice(0, 10);
+    await releaseExpiredHolds();
 
-    const [upcomingAgg, allAgg, monthlyAgg] = await Promise.all([
-      bookingsCollection.countDocuments({
-        user_email: email,
-        status: "confirmed",
-        booking_date: { $gte: today },
-      }),
+    const sixMonthsAgo = new Date();
+    sixMonthsAgo.setUTCDate(1);
+    sixMonthsAgo.setUTCHours(0, 0, 0, 0);
+    sixMonthsAgo.setUTCMonth(sixMonthsAgo.getUTCMonth() - 5);
+
+    const [summaryAgg, monthlyAgg] = await Promise.all([
       bookingsCollection
-        .aggregate<{ hours: number; spent: number; totalBookings: number }>([
-          { $match: { user_email: email } },
+        .aggregate([
+          { $match: { user_email: req.user.email } },
           {
             $group: {
               _id: null,
-              hours: {
-                $sum: {
-                  $cond: [{ $eq: ["$status", "confirmed"] }, "$hours", 0],
-                },
-              },
-              spent: {
-                $sum: {
-                  $cond: [{ $eq: ["$status", "confirmed"] }, "$total_price", 0],
-                },
-              },
               totalBookings: { $sum: 1 },
+              confirmedBookings: {
+                $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
+              },
+              pendingBookings: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$status", ["pending", "pending_payment"]] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              totalSpent: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
+                },
+              },
+              dueAtVenue: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $eq: ["$status", "confirmed"] },
+                        { $in: ["$payment_status", [...PAID_STATUSES]] },
+                      ],
+                    },
+                    { $ifNull: ["$due_amount", 0] },
+                    0,
+                  ],
+                },
+              },
             },
           },
         ])
         .toArray(),
-      // Latest 6 months of non-cancelled booking activity
+
       bookingsCollection
-        .aggregate<{ _id: string; count: number; spent: number }>([
-          { $match: { user_email: email, status: { $ne: "cancelled" } } },
+        .aggregate([
+          {
+            $match: {
+              user_email: req.user.email,
+              created_at: { $gte: sixMonthsAgo },
+              status: { $nin: ["cancelled", "expired"] },
+            },
+          },
           {
             $group: {
               _id: {
-                $dateToString: {
-                  format: "%Y-%m",
-                  date: "$created_at",
-                  timezone: "UTC",
-                },
+                $dateToString: { format: "%Y-%m", date: "$created_at" },
               },
-              count: { $sum: 1 },
+              bookings: { $sum: 1 },
               spent: {
                 $sum: {
-                  $cond: [{ $eq: ["$status", "confirmed"] }, "$total_price", 0],
+                  $cond: [
+                    { $in: ["$payment_status", [...PAID_STATUSES]] },
+                    { $ifNull: ["$paid_amount", 0] },
+                    0,
+                  ],
                 },
               },
             },
           },
-          { $sort: { _id: -1 } },
-          { $limit: 6 },
+          { $sort: { _id: 1 } },
         ])
         .toArray(),
     ]);
 
-    const totals = allAgg[0] ?? { hours: 0, spent: 0, totalBookings: 0 };
+    const summary = summaryAgg[0] ?? {
+      totalBookings: 0,
+      confirmedBookings: 0,
+      pendingBookings: 0,
+      totalSpent: 0,
+      dueAtVenue: 0,
+    };
+
+    const monthMap = new Map(
+      monthlyAgg.map((m) => [
+        String(m._id),
+        { bookings: Number(m.bookings), spent: Number(m.spent) },
+      ]),
+    );
+
+    const monthlyActivity: Array<{
+      month: string;
+      bookings: number;
+      spent: number;
+    }> = [];
+
+    for (let i = 0; i < 6; i++) {
+      const d = new Date(sixMonthsAgo);
+      d.setUTCMonth(sixMonthsAgo.getUTCMonth() + i);
+      const key = d.toISOString().slice(0, 7);
+      const hit = monthMap.get(key);
+      monthlyActivity.push({
+        month: key,
+        bookings: hit?.bookings ?? 0,
+        spent: hit?.spent ?? 0,
+      });
+    }
 
     res.status(200).json({
       success: true,
       data: {
-        kpis: {
-          upcomingMatches: upcomingAgg,
-          totalHoursPlayed: Number(totals.hours.toFixed(2)),
-          totalSpent: Number(totals.spent.toFixed(2)),
-          totalBookings: totals.totalBookings,
-        },
-        monthlyActivity: monthlyAgg.reverse().map((r) => ({
-          month: r._id,
-          count: r.count,
-          spent: r.spent,
-        })),
+        totalBookings: Number(summary.totalBookings),
+        confirmedBookings: Number(summary.confirmedBookings),
+        pendingBookings: Number(summary.pendingBookings),
+        totalSpent: Number(summary.totalSpent),
+        dueAtVenue: Number(summary.dueAtVenue),
+        monthlyActivity,
       },
     });
-  } catch (err) {
-    next(err);
+  } catch (error: unknown) {
+    next(error);
   }
 };

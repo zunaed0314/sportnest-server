@@ -1,149 +1,125 @@
+import "dotenv/config";
 import dns from "node:dns";
-if (process.env.NODE_ENV !== "production") {
-  dns.setServers(["8.8.8.8", "8.8.4.4"]);
+
+if (process.env.NODE_ENV !== "production" && !process.env.VERCEL) {
+  dns.setServers(["8.8.8.8", "1.1.1.1"]);
 }
 
 import express, {
-  type Express,
+  type NextFunction,
   type Request,
   type Response,
-  type NextFunction,
 } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import rateLimit from "express-rate-limit";
-import multer from "multer";
+
 import { env } from "./config/env";
 import { connectToMongoDB } from "./config/db";
 import authRoutes from "./routes/auth.routes";
 import facilityRoutes from "./routes/facility.routes";
 import bookingRoutes from "./routes/booking.routes";
-import statsRoutes from "./routes/stats.routes";
 import uploadRoutes from "./routes/upload.routes";
+import statsRoutes from "./routes/stats.routes";
+import paymentRoutes from "./routes/payment.routes";
 
-const app: Express = express();
+const app = express();
 
-// Trust Vercel's reverse proxy in production so rate limiting reads real client IPs
-if (env.NODE_ENV === "production") {
-  app.set("trust proxy", 1);
-}
+// Required on Vercel so secure cookies and rate-limiter read X-Forwarded-* headers
+app.set("trust proxy", 1);
 
-const allowedOrigins = Array.from(
-  new Set(
-    env.NODE_ENV === "production"
-      ? [env.CLIENT_URL]
-      : [env.CLIENT_URL, "http://localhost:3000"],
-  ),
+const allowedOrigins = [env.CLIENT_URL, "http://localhost:3000"]
+  .filter((origin): origin is string => Boolean(origin))
+  .map((origin) => origin.replace(/\/+$/, ""));
+
+app.use(
+  helmet({
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  }),
 );
 
-// Security & core middleware
-app.use(helmet());
 app.use(
   cors({
-    origin: allowedOrigins,
-    credentials: true,
-    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  }),
-);
-
-app.use(
-  rateLimit({
-    windowMs: 60 * 1000,
-    limit: 100,
-    message: {
-      success: false,
-      message: "Too many requests. Please try again later.",
+    origin(origin, callback) {
+      // Allow server-to-server calls (SSLCommerz IPN/callbacks, curl, Next.js SSR)
+      if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ""))) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS blocked origin: ${origin}`));
     },
+    credentials: true,
   }),
 );
 
-app.use(express.json());
 app.use(cookieParser());
+app.use(express.json({ limit: "1mb" }));
 
-// Request logger middleware
-app.use((req: Request, _res: Response, next: NextFunction): void => {
-  console.log(`${req.method} ${req.url}`);
-  next();
+// Required for SSLCommerz POST form-encoded callbacks
+app.use(express.urlencoded({ extended: true }));
+
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: (req) => req.path.startsWith("/payments/"),
 });
 
-// Health check route (runs WITHOUT waiting on MongoDB)
-app.get("/", (_req: Request, res: Response): void => {
+app.use(apiLimiter);
+
+app.get("/", (_req, res) => {
   res.status(200).json({
     success: true,
-    message: "SportNest server is running.",
+    service: "sportnest-server",
+    status: "ok",
   });
 });
 
-// Database connection middleware (runs for all API routes below)
-app.use(
-  async (_req: Request, _res: Response, next: NextFunction): Promise<void> => {
-    try {
-      await connectToMongoDB();
-      next();
-    } catch (error: unknown) {
-      next(error);
-    }
-  },
-);
+app.get("/health", (_req, res) => {
+  res.status(200).json({ success: true, status: "healthy" });
+});
 
-// API Routes
+// Ensure MongoDB connection & indexes are ready on Vercel cold starts
+app.use(async (_req, _res, next) => {
+  try {
+    await connectToMongoDB();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.use("/auth", authRoutes);
 app.use("/facilities", facilityRoutes);
 app.use("/bookings", bookingRoutes);
-app.use("/stats", statsRoutes);
 app.use("/uploads", uploadRoutes);
+app.use("/stats", statsRoutes);
+app.use("/payments", paymentRoutes);
 
-// 404 Not Found handler (JSON instead of Express default HTML)
-app.use((_req: Request, res: Response): void => {
-  res.status(404).json({
+app.use((_req, res) => {
+  res.status(404).json({ success: false, message: "Route not found" });
+});
+
+app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+  console.error("Unhandled Express error:", err);
+  res.status(500).json({
     success: false,
-    message: "Route not found.",
+    message: err.message || "Internal server error",
   });
 });
 
-// Global Error Handler (Express requires all 4 parameters to recognize error middleware)
-app.use(
-  (err: unknown, _req: Request, res: Response, _next: NextFunction): void => {
-    if (err instanceof multer.MulterError) {
-      const multerMessage =
-        err.code === "LIMIT_FILE_SIZE"
-          ? "Each image must be under 5 MB."
-          : err.code === "LIMIT_FILE_COUNT"
-            ? "You can upload at most 6 images per request."
-            : err.message;
-      res.status(400).json({
-        success: false,
-        message: multerMessage,
+if (!process.env.VERCEL) {
+  connectToMongoDB()
+    .then(() => {
+      app.listen(env.PORT, () => {
+        console.log(`SportNest server running on http://localhost:${env.PORT}`);
       });
-      return;
-    }
-
-    if (err instanceof SyntaxError && "status" in err && err.status === 400) {
-      res.status(400).json({
-        success: false,
-        message: "Invalid JSON payload.",
-      });
-      return;
-    }
-
-    const message =
-      err instanceof Error ? err.message : "Internal server error.";
-    console.error("Unhandled server error:", err);
-
-    res.status(500).json({
-      success: false,
-      message:
-        env.NODE_ENV === "production" ? "Internal server error." : message,
+    })
+    .catch((error: unknown) => {
+      console.error("Failed to start server:", error);
+      process.exit(1);
     });
-  },
-);
+}
 
 export default app;
-
-if (env.NODE_ENV !== "production") {
-  app.listen(env.PORT, () => {
-    console.log(`SportNest server listening on http://localhost:${env.PORT}`);
-  });
-}

@@ -26,6 +26,7 @@
     "jose-cjs": "^6.2.3",
     "mongodb": "^7.9.1",
     "multer": "^2.5.0",
+    "sslcommerz-lts": "^1.2.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {

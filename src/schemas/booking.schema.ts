@@ -3,9 +3,11 @@ import type { BookingStatus } from "../types/models";
 import { timeSlotSchema } from "./facility.schema";
 
 export const BOOKING_STATUSES = [
+  "pending_payment",
   "pending",
   "confirmed",
   "cancelled",
+  "expired",
 ] as const satisfies readonly BookingStatus[];
 
 export const UPDATABLE_BOOKING_STATUSES = [

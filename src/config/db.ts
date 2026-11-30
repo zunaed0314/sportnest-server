@@ -24,16 +24,39 @@ export const bookingsCollection: Collection<BookingDocument> =
   db.collection<BookingDocument>("bookings");
 
 const ensureIndexes = async (): Promise<void> => {
-  await bookingsCollection.createIndex(
-    { facility_id: 1, booking_date: 1, time_slot: 1 },
-    {
-      name: "unique_active_booking_slot",
-      unique: true,
-      partialFilterExpression: {
-        status: { $in: ["pending", "confirmed"] },
+  const partialFilterExpression = {
+    status: { $in: ["pending_payment", "pending", "confirmed"] },
+  };
+
+  try {
+    await bookingsCollection.createIndex(
+      { facility_id: 1, booking_date: 1, time_slot: 1 },
+      {
+        name: "unique_active_booking_slot",
+        unique: true,
+        partialFilterExpression,
       },
-    },
-  );
+    );
+  } catch (error: unknown) {
+    const code =
+      typeof error === "object" && error !== null && "code" in error
+        ? (error as { code?: number }).code
+        : undefined;
+
+    if (code === 85 || code === 86) {
+      await bookingsCollection.dropIndex("unique_active_booking_slot");
+      await bookingsCollection.createIndex(
+        { facility_id: 1, booking_date: 1, time_slot: 1 },
+        {
+          name: "unique_active_booking_slot",
+          unique: true,
+          partialFilterExpression,
+        },
+      );
+    } else {
+      throw error;
+    }
+  }
 };
 
 let connectionPromise: Promise<MongoClient> | null = null;
