@@ -29,175 +29,168 @@ async function buildDashboardStats(
     created_at: { $gte: windowStart },
   };
 
-  const [totalFacilities, kpiAgg, trendAgg, sportSplitAgg, topVenuesAgg] =
-    await Promise.all([
-      facilitiesCollection.countDocuments(facilityScopeFilter),
+  const [
+    activeVenues,
+    windowKpiAgg,
+    pendingAllTime,
+    trendAgg,
+    sportSplitAgg,
+    topVenuesAgg,
+  ] = await Promise.all([
+    facilitiesCollection.countDocuments(facilityScopeFilter),
 
-      bookingsCollection
-        .aggregate([
-          { $match: scopeFilter },
-          {
-            $group: {
-              _id: null,
-              totalBookings: { $sum: 1 },
-              confirmedBookings: {
-                $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
-              },
-              pendingBookings: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$status", ["pending", "pending_payment"]] },
-                    1,
-                    0,
-                  ],
-                },
-              },
-              cancelledBookings: {
-                $sum: {
-                  $cond: [{ $in: ["$status", ["cancelled", "expired"]] }, 1, 0],
-                },
-              },
-              // Only verified gateway payments count as collected revenue
-              totalRevenue: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$payment_status", [...PAID_STATUSES]] },
-                    { $ifNull: ["$paid_amount", 0] },
-                    0,
-                  ],
-                },
-              },
-              // Remaining balance due at the venue for confirmed bookings
-              dueAtVenue: {
-                $sum: {
-                  $cond: [
-                    {
-                      $and: [
-                        { $eq: ["$status", "confirmed"] },
-                        { $in: ["$payment_status", [...PAID_STATUSES]] },
-                      ],
-                    },
-                    { $ifNull: ["$due_amount", 0] },
-                    0,
-                  ],
-                },
+    bookingsCollection
+      .aggregate([
+        { $match: windowMatch },
+        {
+          $group: {
+            _id: null,
+            totalBookings: { $sum: 1 },
+            confirmedBookings: {
+              $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
+            },
+            // Only verified gateway payments count as collected revenue
+            totalRevenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$payment_status", [...PAID_STATUSES]] },
+                  { $ifNull: ["$paid_amount", 0] },
+                  0,
+                ],
               },
             },
-          },
-        ])
-        .toArray(),
-
-      bookingsCollection
-        .aggregate([
-          { $match: windowMatch },
-          {
-            $group: {
-              _id: {
-                $dateToString: { format: "%Y-%m-%d", date: "$created_at" },
-              },
-              bookings: { $sum: 1 },
-              revenue: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$payment_status", [...PAID_STATUSES]] },
-                    { $ifNull: ["$paid_amount", 0] },
-                    0,
-                  ],
-                },
-              },
-            },
-          },
-          { $sort: { _id: 1 } },
-        ])
-        .toArray(),
-
-      bookingsCollection
-        .aggregate([
-          {
-            $match: {
-              ...windowMatch,
-              status: { $nin: ["cancelled", "expired"] },
-            },
-          },
-          {
-            $lookup: {
-              from: "facilities",
-              localField: "facility_id",
-              foreignField: "_id",
-              as: "facilityDoc",
-            },
-          },
-          {
-            $addFields: {
-              resolved_sport: {
-                $ifNull: [
-                  "$facility_type",
+            // Remaining balance due at the venue for confirmed paid bookings
+            dueAtVenue: {
+              $sum: {
+                $cond: [
                   {
-                    $ifNull: [
-                      { $arrayElemAt: ["$facilityDoc.facility_type", 0] },
-                      "Other",
+                    $and: [
+                      { $eq: ["$status", "confirmed"] },
+                      { $in: ["$payment_status", [...PAID_STATUSES]] },
                     ],
                   },
+                  { $ifNull: ["$due_amount", 0] },
+                  0,
                 ],
               },
             },
           },
-          {
-            $group: {
-              _id: "$resolved_sport",
-              count: { $sum: 1 },
-              revenue: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$payment_status", [...PAID_STATUSES]] },
-                    { $ifNull: ["$paid_amount", 0] },
-                    0,
+        },
+      ])
+      .toArray(),
+
+    bookingsCollection.countDocuments({
+      ...scopeFilter,
+      status: { $in: ["pending", "pending_payment"] },
+    }),
+
+    bookingsCollection
+      .aggregate([
+        { $match: windowMatch },
+        {
+          $group: {
+            _id: {
+              $dateToString: { format: "\%Y-\%m-\%d", date: "$created_at" },
+            },
+            bookings: { $sum: 1 },
+            revenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$payment_status", [...PAID_STATUSES]] },
+                  { $ifNull: ["$paid_amount", 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+        { $sort: { _id: 1 } },
+      ])
+      .toArray(),
+
+    bookingsCollection
+      .aggregate([
+        {
+          $match: {
+            ...windowMatch,
+            status: { $nin: ["cancelled", "expired"] },
+          },
+        },
+        {
+          $lookup: {
+            from: "facilities",
+            localField: "facility_id",
+            foreignField: "_id",
+            as: "facilityDoc",
+          },
+        },
+        {
+          $addFields: {
+            resolved_sport: {
+              $ifNull: [
+                "$facility_type",
+                {
+                  $ifNull: [
+                    { $arrayElemAt: ["$facilityDoc.facility_type", 0] },
+                    "Other",
                   ],
                 },
+              ],
+            },
+          },
+        },
+        {
+          $group: {
+            _id: "$resolved_sport",
+            count: { $sum: 1 },
+            revenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$payment_status", [...PAID_STATUSES]] },
+                  { $ifNull: ["$paid_amount", 0] },
+                  0,
+                ],
               },
             },
           },
-          { $sort: { count: -1 } },
-        ])
-        .toArray(),
+        },
+        { $sort: { count: -1 } },
+      ])
+      .toArray(),
 
-      bookingsCollection
-        .aggregate([
-          {
-            $match: {
-              ...windowMatch,
-              status: "confirmed",
-            },
+    bookingsCollection
+      .aggregate([
+        {
+          $match: {
+            ...windowMatch,
+            status: "confirmed",
           },
-          {
-            $group: {
-              _id: "$facility_id",
-              facility_name: {
-                $first: { $ifNull: ["$facility_name", "Venue"] },
-              },
-              bookings: { $sum: 1 },
-              revenue: {
-                $sum: {
-                  $cond: [
-                    { $in: ["$payment_status", [...PAID_STATUSES]] },
-                    { $ifNull: ["$paid_amount", 0] },
-                    0,
-                  ],
-                },
+        },
+        {
+          $group: {
+            _id: "$facility_id",
+            name: { $first: { $ifNull: ["$facility_name", "Venue"] } },
+            bookings: { $sum: 1 },
+            revenue: {
+              $sum: {
+                $cond: [
+                  { $in: ["$payment_status", [...PAID_STATUSES]] },
+                  { $ifNull: ["$paid_amount", 0] },
+                  0,
+                ],
               },
             },
           },
-          { $sort: { revenue: -1, bookings: -1 } },
-          { $limit: 5 },
-        ])
-        .toArray(),
-    ]);
+        },
+        { $sort: { bookings: -1, revenue: -1 } },
+        { $limit: 5 },
+      ])
+      .toArray(),
+  ]);
 
-  const kpi = kpiAgg[0] ?? {
+  const kpi = windowKpiAgg[0] ?? {
     totalBookings: 0,
     confirmedBookings: 0,
-    pendingBookings: 0,
-    cancelledBookings: 0,
     totalRevenue: 0,
     dueAtVenue: 0,
   };
@@ -225,23 +218,22 @@ async function buildDashboardStats(
   return {
     window: windowDays,
     kpis: {
-      totalFacilities,
-      totalBookings: Number(kpi.totalBookings),
-      confirmedBookings: Number(kpi.confirmedBookings),
-      pendingBookings: Number(kpi.pendingBookings),
-      cancelledBookings: Number(kpi.cancelledBookings),
       totalRevenue: Number(kpi.totalRevenue),
       dueAtVenue: Number(kpi.dueAtVenue),
+      pendingApprovals: pendingAllTime,
+      confirmedBookings: Number(kpi.confirmedBookings),
+      activeVenues,
+      totalBookings: Number(kpi.totalBookings),
     },
     trend,
-    sportSplit: sportSplitAgg.map((row) => ({
+    bySport: sportSplitAgg.map((row) => ({
       sport: String(row._id),
       count: Number(row.count),
       revenue: Number(row.revenue),
     })),
-    topFacilities: topVenuesAgg.map((row) => ({
+    topVenues: topVenuesAgg.map((row) => ({
       facility_id: String(row._id),
-      facility_name: String(row.facility_name),
+      name: String(row.name),
       bookings: Number(row.bookings),
       revenue: Number(row.revenue),
     })),
@@ -306,7 +298,7 @@ export const getOwnerStats = async (
     const ownedIds = ownedFacilities.map((f) => f._id);
     const windowDays = (parsed.data.window ?? 30) as 7 | 30 | 90;
 
-    const data = await buildDashboardStats(
+    const stats = await buildDashboardStats(
       {
         $or: [
           { owner_email: req.user.email },
@@ -317,7 +309,20 @@ export const getOwnerStats = async (
       windowDays,
     );
 
-    res.status(200).json({ success: true, data });
+    res.status(200).json({
+      success: true,
+      data: {
+        window: stats.window,
+        kpis: {
+          totalRevenue: stats.kpis.totalRevenue,
+          dueAtVenue: stats.kpis.dueAtVenue,
+          confirmedBookings: stats.kpis.confirmedBookings,
+          pendingBookings: stats.kpis.pendingApprovals,
+          totalFacilities: stats.kpis.activeVenues,
+        },
+        topFacilities: stats.topVenues,
+      },
+    });
   } catch (error: unknown) {
     next(error);
   }
@@ -340,6 +345,7 @@ export const getCustomerStats = async (
 
     await releaseExpiredHolds();
 
+    const todayStr = formatIsoDate(new Date());
     const sixMonthsAgo = new Date();
     sixMonthsAgo.setUTCDate(1);
     sixMonthsAgo.setUTCHours(0, 0, 0, 0);
@@ -353,14 +359,25 @@ export const getCustomerStats = async (
             $group: {
               _id: null,
               totalBookings: { $sum: 1 },
-              confirmedBookings: {
-                $sum: { $cond: [{ $eq: ["$status", "confirmed"] }, 1, 0] },
-              },
-              pendingBookings: {
+              upcomingMatches: {
                 $sum: {
                   $cond: [
-                    { $in: ["$status", ["pending", "pending_payment"]] },
+                    {
+                      $and: [
+                        { $eq: ["$status", "confirmed"] },
+                        { $gte: ["$booking_date", todayStr] },
+                      ],
+                    },
                     1,
+                    0,
+                  ],
+                },
+              },
+              totalHoursPlayed: {
+                $sum: {
+                  $cond: [
+                    { $eq: ["$status", "confirmed"] },
+                    { $ifNull: ["$hours", 0] },
                     0,
                   ],
                 },
@@ -405,9 +422,9 @@ export const getCustomerStats = async (
           {
             $group: {
               _id: {
-                $dateToString: { format: "%Y-%m", date: "$created_at" },
+                $dateToString: { format: "\%Y-\%m", date: "$created_at" },
               },
-              bookings: { $sum: 1 },
+              count: { $sum: 1 },
               spent: {
                 $sum: {
                   $cond: [
@@ -426,8 +443,8 @@ export const getCustomerStats = async (
 
     const summary = summaryAgg[0] ?? {
       totalBookings: 0,
-      confirmedBookings: 0,
-      pendingBookings: 0,
+      upcomingMatches: 0,
+      totalHoursPlayed: 0,
       totalSpent: 0,
       dueAtVenue: 0,
     };
@@ -435,13 +452,13 @@ export const getCustomerStats = async (
     const monthMap = new Map(
       monthlyAgg.map((m) => [
         String(m._id),
-        { bookings: Number(m.bookings), spent: Number(m.spent) },
+        { count: Number(m.count), spent: Number(m.spent) },
       ]),
     );
 
     const monthlyActivity: Array<{
       month: string;
-      bookings: number;
+      count: number;
       spent: number;
     }> = [];
 
@@ -452,7 +469,7 @@ export const getCustomerStats = async (
       const hit = monthMap.get(key);
       monthlyActivity.push({
         month: key,
-        bookings: hit?.bookings ?? 0,
+        count: hit?.count ?? 0,
         spent: hit?.spent ?? 0,
       });
     }
@@ -460,11 +477,13 @@ export const getCustomerStats = async (
     res.status(200).json({
       success: true,
       data: {
-        totalBookings: Number(summary.totalBookings),
-        confirmedBookings: Number(summary.confirmedBookings),
-        pendingBookings: Number(summary.pendingBookings),
-        totalSpent: Number(summary.totalSpent),
-        dueAtVenue: Number(summary.dueAtVenue),
+        kpis: {
+          upcomingMatches: Number(summary.upcomingMatches),
+          totalHoursPlayed: Number(Number(summary.totalHoursPlayed).toFixed(1)),
+          totalSpent: Number(summary.totalSpent),
+          dueAtVenue: Number(summary.dueAtVenue),
+          totalBookings: Number(summary.totalBookings),
+        },
         monthlyActivity,
       },
     });
