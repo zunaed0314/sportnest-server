@@ -21,6 +21,8 @@ const ACTIVE_SLOT_STATUSES: BookingStatus[] = [
   "confirmed",
 ];
 
+const DHAKA_OFFSET_MS = 6 * 60 * 60 * 1000;
+
 const parseObjectId = (
   rawId: string | string[] | undefined,
 ): ObjectId | null => {
@@ -70,6 +72,23 @@ export const createBooking = async (
       return;
     }
 
+    const parsedSlot = parseTimeSlot(time_slot);
+    const dhakaNow = new Date(Date.now() + DHAKA_OFFSET_MS);
+    const dhakaToday = dhakaNow.toISOString().slice(0, 10);
+    const dhakaMinutes = dhakaNow.getUTCHours() * 60 + dhakaNow.getUTCMinutes();
+
+    if (
+      booking_date === dhakaToday &&
+      parsedSlot &&
+      parsedSlot.startMinutes <= dhakaMinutes
+    ) {
+      res.status(400).json({
+        success: false,
+        message: "This time slot has already started or passed for today.",
+      });
+      return;
+    }
+
     await releaseExpiredHolds();
 
     const facility = await facilitiesCollection.findOne({
@@ -107,7 +126,6 @@ export const createBooking = async (
       return;
     }
 
-    const parsedSlot = parseTimeSlot(time_slot);
     const hours = parsedSlot
       ? Number(
           ((parsedSlot.endMinutes - parsedSlot.startMinutes) / 60).toFixed(2),
@@ -382,6 +400,14 @@ export const updateBookingStatus = async (
       return;
     }
 
+    if (booking.status === "cancelled" || booking.status === "expired") {
+      res.status(400).json({
+        success: false,
+        message: `Cannot change status of a ${booking.status} booking.`,
+      });
+      return;
+    }
+
     let ownerEmail = booking.owner_email;
     if (!ownerEmail) {
       const facility = await facilitiesCollection.findOne(
@@ -430,7 +456,6 @@ export const updateBookingStatus = async (
       { returnDocument: "after" },
     );
 
-    // Keep facility booking_count in sync with confirmed bookings
     if (booking.status !== "confirmed" && nextStatus === "confirmed") {
       await facilitiesCollection.updateOne(
         { _id: booking.facility_id },
@@ -449,6 +474,19 @@ export const updateBookingStatus = async (
       data: updated,
     });
   } catch (error: unknown) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: number }).code === 11000
+    ) {
+      res.status(409).json({
+        success: false,
+        message: "This time slot is already booked by another player.",
+      });
+      return;
+    }
+
     next(error);
   }
 };

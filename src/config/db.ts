@@ -8,6 +8,9 @@ import { env } from "./env";
 import type { BookingDocument, FacilityDocument } from "../types/models";
 
 const client = new MongoClient(env.MONGODB_URI, {
+  maxPoolSize: 10,
+  serverSelectionTimeoutMS: 10000,
+  connectTimeoutMS: 10000,
   serverApi: {
     version: ServerApiVersion.v1,
     strict: true,

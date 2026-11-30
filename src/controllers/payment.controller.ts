@@ -93,33 +93,63 @@ async function verifyAndConfirmTransaction(tranId: string, valId: string) {
 
   const isFullPayment = paidAmount >= booking.total_price;
   const dueAmount = Math.max(0, booking.total_price - paidAmount);
+  const wasAlreadyConfirmed = booking.status === "confirmed";
 
-  const updateResult = await bookingsCollection.updateOne(
-    {
-      _id: booking._id,
-      payment_status: { $nin: ["advance_paid", "paid"] },
-    },
-    {
-      $set: {
-        status: "confirmed",
-        payment_status: isFullPayment ? "paid" : "advance_paid",
-        paid_amount: paidAmount,
-        due_amount: dueAmount,
-        val_id: validation.val_id || valId,
-        bank_tran_id: validation.bank_tran_id ?? null,
-        card_type: validation.card_type ?? null,
-        paid_at: new Date(),
-        updated_at: new Date(),
+  try {
+    const updateResult = await bookingsCollection.updateOne(
+      {
+        _id: booking._id,
+        payment_status: { $nin: ["advance_paid", "paid"] },
       },
-      $unset: { hold_expires_at: "" },
-    },
-  );
-
-  if (updateResult.modifiedCount > 0) {
-    await facilitiesCollection.updateOne(
-      { _id: booking.facility_id },
-      { $inc: { booking_count: 1 } },
+      {
+        $set: {
+          status: "confirmed",
+          payment_status: isFullPayment ? "paid" : "advance_paid",
+          paid_amount: paidAmount,
+          due_amount: dueAmount,
+          val_id: validation.val_id || valId,
+          bank_tran_id: validation.bank_tran_id ?? null,
+          card_type: validation.card_type ?? null,
+          paid_at: new Date(),
+          updated_at: new Date(),
+        },
+        $unset: { hold_expires_at: "" },
+      },
     );
+
+    if (updateResult.modifiedCount > 0 && !wasAlreadyConfirmed) {
+      await facilitiesCollection.updateOne(
+        { _id: booking.facility_id },
+        { $inc: { booking_count: 1 } },
+      );
+    }
+  } catch (error: unknown) {
+    const isDuplicateSlot =
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      (error as { code?: number }).code === 11000;
+
+    if (isDuplicateSlot) {
+      // Hold expired and another player booked the slot — preserve payment proof for refund
+      await bookingsCollection.updateOne(
+        { _id: booking._id },
+        {
+          $set: {
+            payment_status: isFullPayment ? "paid" : "advance_paid",
+            paid_amount: paidAmount,
+            val_id: validation.val_id || valId,
+            bank_tran_id: validation.bank_tran_id ?? null,
+            card_type: validation.card_type ?? null,
+            paid_at: new Date(),
+            updated_at: new Date(),
+          },
+        },
+      );
+      return { ok: false, reason: "slot_expired_contact_support" };
+    }
+
+    throw error;
   }
 
   return { ok: true, booking };
